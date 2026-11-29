@@ -100,6 +100,21 @@ async def main():
         check("bad WIFI format -> ERR", await link.ask("WIFI nopipe", "ERR"))
         check("HELP lists commands", await link.ask("HELP", "CMDS"))
 
+        # ---- settings ----
+        check("SET brightness 80", await link.ask("SET brightness 80", "OK brightness 80"))
+        check("SET brightness clamps to 255", await link.ask("SET brightness 999", "OK brightness 255"))
+        check("SET flip 1", await link.ask("SET flip 1", "OK flip 1"))
+        check("SET loops 3", await link.ask("SET loops 3", "OK loops 3"))
+        check("SET loops clamps to 10", await link.ask("SET loops 99", "OK loops 10"))
+        check("SET unknown key -> ERR", await link.ask("SET volume 5", "ERR"))
+        check("SET without value -> ERR", await link.ask("SET flip", "ERR"))
+        await link.send("SET brightness 120")
+        d = kv(await link.ask("STATUS", "STATUS") or "")
+        check("STATUS reflects settings", d.get("bright") == "120" and d.get("flip") == "1" and d.get("loops") == "10", str(d))
+        await link.send("SET flip 0")
+        await link.send("SET loops 2")
+        await link.send("SET brightness 255")
+
         # ---- Flappy ----
         check("GAME flappy accepted", await link.ask("GAME flappy", "OK game flappy"))
         await asyncio.sleep(1.0)

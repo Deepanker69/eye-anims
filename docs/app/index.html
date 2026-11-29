@@ -119,6 +119,18 @@
   </section>
 
   <section class="card">
+    <h2>Settings</h2>
+    <label for="bright">Screen brightness <span id="brightVal" class="sub"></span></label>
+    <input id="bright" type="range" min="0" max="255" step="5" value="255" disabled>
+    <label for="loops">Plays per animation in "Cycle all" <span id="loopsVal" class="sub"></span></label>
+    <input id="loops" type="range" min="1" max="10" step="1" value="2" disabled>
+    <label class="row" style="margin-top:14px;color:var(--text);font-size:1rem;gap:10px">
+      <input id="flip" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> Flip screen 180°
+    </label>
+    <div class="sub" style="margin-top:8px">Saved on the device, so they stay after a restart.</div>
+  </section>
+
+  <section class="card">
     <h2>Games</h2>
     <div class="row">
       <button id="btnFlappy" disabled>Flappy</button>
@@ -150,6 +162,7 @@
   const $ = id => document.getElementById(id);
   const P = window.EyeProto;
 
+  let dragging = false, settingTimer = null;
   let device = null, rx = null, tx = null, buf = '', chain = Promise.resolve(), poll = null, current = '';
   const dec = new TextDecoder();
 
@@ -169,7 +182,7 @@
     $('chipText').textContent = on ? 'Connected' + (name ? ' · ' + name : '') : 'Disconnected';
     $('btnConnect').disabled = on;
     $('btnDisconnect').disabled = !on;
-    for (const id of ['btnWifi','btnForget','btnEyes','btnDefault','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnEyes','btnDefault','bright','loops','flip','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     if (!on) {
       $('fwline').textContent = 'Not connected';
@@ -225,6 +238,11 @@
     current = d.mode || '';
     $('sMode').textContent = current.replace(':', ' · ') || '-';
     $('sDefault').textContent = d.default || '-';
+    if (!dragging) {
+      if (d.bright !== undefined) { $('bright').value = d.bright; $('brightVal').textContent = Math.round(d.bright / 2.55) + '%'; }
+      if (d.loops !== undefined) { $('loops').value = d.loops; $('loopsVal').textContent = d.loops + '×'; }
+      if (d.flip !== undefined) $('flip').checked = d.flip === '1';
+    }
     $('sTouch').textContent = d.touch === '1' ? 'touched' : 'idle';
     $('sUp').textContent = fmtUp(d.up || 0);
     $('sBestF').textContent = d.best_flappy || '0';
@@ -279,6 +297,20 @@
       catch (e) { toast(e.message); }
     };
     $('btnForget').onclick = () => { if (confirm('Forget the saved Wi-Fi on the device?')) send('FORGET'); };
+    // settings: slider moves are throttled so Bluetooth isn't flooded
+    function slider(id, key, valId, fmt) {
+      const el = $(id);
+      el.addEventListener('pointerdown', () => { dragging = true; });
+      el.addEventListener('input', () => {
+        $(valId).textContent = fmt(el.value);
+        clearTimeout(settingTimer);
+        settingTimer = setTimeout(() => send('SET ' + key + ' ' + el.value, true), 120);
+      });
+      el.addEventListener('change', () => { dragging = false; send('SET ' + key + ' ' + el.value); });
+    }
+    slider('bright', 'brightness', 'brightVal', v => Math.round(v / 2.55) + '%');
+    slider('loops', 'loops', 'loopsVal', v => v + '×');
+    $('flip').onchange = () => send('SET flip ' + ($('flip').checked ? 1 : 0));
     $('btnEyes').onclick = () => send('EYES');
     $('btnDefault').onclick = () => send('DEFAULT');
     $('btnAuto').onclick = () => send('AUTO');

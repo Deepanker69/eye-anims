@@ -24,7 +24,6 @@
 #define FRAME_BYTES 1024
 #define MAX_ANIMS 200
 #define MAX_FILE_BYTES (150 * 1024)
-#define LOOPS_PER_ANIM 2
 #define CMD_LEN 160
 
 Adafruit_SSD1306 display(SCREEN_W, SCREEN_H, &Wire, -1);
@@ -46,6 +45,9 @@ bool reqNext = false, reqAuto = false, reqWifi = false, reqReload = false, reqEx
 bool reqMenu = false, reqEyes = false;
 bool cycleAll = false;         // false = loop the default eye animation, true = cycle all animations
 String playingName = "";
+int loopsPerAnim = 2;          // cycle mode: loops before moving on (setting)
+int brightness = 255;          // 0-255 (setting)
+bool flipScreen = false;       // rotate 180 degrees (setting)
 int lastGame = 2;
 
 // touch events (all used from the main task only)
@@ -111,6 +113,18 @@ void pollSerial() {
 
 bool haveCreds() { return prefs.getString("ssid", "").length() > 0; }
 
+void applySettings() {
+  display.setRotation(flipScreen ? 2 : 0);
+  display.ssd1306_command(SSD1306_SETCONTRAST);
+  display.ssd1306_command((uint8_t)brightness);
+}
+
+void loadSettings() {
+  brightness = prefs.getInt("bright", 255);
+  flipScreen = prefs.getBool("flip", false);
+  loopsPerAnim = prefs.getInt("loops", 2);
+}
+
 String defaultName() {
   String d = prefs.getString("def", "");
   for (int i = 0; i < nameCount; i++) if (names[i] == d) return d;
@@ -127,6 +141,9 @@ void sendStatus() {
   s += " mode=" + modeStr;
   s += " anims=" + String(nameCount);
   s += " default=" + defaultName();
+  s += " bright=" + String(brightness);
+  s += " flip=" + String(flipScreen ? 1 : 0);
+  s += " loops=" + String(loopsPerAnim);
   s += " touch=" + String(digitalRead(PIN_TOUCH) == HIGH ? 1 : 0);
   s += " best_flappy=" + String(prefs.getUInt("bestF", 0));
   s += " best_dino=" + String(prefs.getUInt("bestD", 0));
@@ -145,7 +162,7 @@ void handleCommand(String line) {
   arg.trim();
 
   if (cmd == "PING") say("PONG");
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST PLAY <name> EYES AUTO NEXT DEFAULT [name] MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST PLAY <name> EYES AUTO NEXT DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST ";
@@ -156,6 +173,26 @@ void handleCommand(String line) {
     for (int i = 0; i < nameCount; i++)
       if (names[i].equalsIgnoreCase(arg)) { reqAnim = names[i]; found = true; break; }
     say(found ? "OK play " + reqAnim : "ERR no such animation (is Wi-Fi up?)");
+  } else if (cmd == "SET") {
+    int sp2 = arg.indexOf(' ');
+    String key = (sp2 < 0) ? arg : arg.substring(0, sp2);
+    String val = (sp2 < 0) ? "" : arg.substring(sp2 + 1);
+    key.toLowerCase();
+    val.trim();
+    if (!val.length()) { say("ERR use: SET <key> <value>"); }
+    else if (key == "brightness") {
+      brightness = constrain(val.toInt(), 0, 255);
+      prefs.putInt("bright", brightness); applySettings();
+      say("OK brightness " + String(brightness));
+    } else if (key == "flip") {
+      flipScreen = val.toInt() != 0;
+      prefs.putBool("flip", flipScreen); applySettings();
+      say("OK flip " + String(flipScreen ? 1 : 0));
+    } else if (key == "loops") {
+      loopsPerAnim = constrain(val.toInt(), 1, 10);
+      prefs.putInt("loops", loopsPerAnim);
+      say("OK loops " + String(loopsPerAnim));
+    } else say("ERR unknown setting");
   } else if (cmd == "EYES") { reqEyes = true; say("OK eyes"); }
   else if (cmd == "MENU") { reqMenu = true; say("OK menu"); }
   else if (cmd == "HOLD") { evHold = true; say("OK hold"); }
@@ -704,6 +741,8 @@ void setup() {
     Serial.println("SSD1306 not found");
     for (;;) delay(1000);
   }
+  loadSettings();
+  applySettings();
   startBLE();
   showLines("EyeBot " FW_VERSION, bleName.c_str(), "Starting...");
   Serial.println("EyeBot " FW_VERSION " ready, BLE name " + bleName);
@@ -741,7 +780,7 @@ void loop() {
     playAnim(holdName, 0);
   } else if (cycleAll) {
     currentIdx = (currentIdx + 1) % nameCount;
-    playAnim(names[currentIdx], LOOPS_PER_ANIM);
+    playAnim(names[currentIdx], loopsPerAnim);
   } else {
     playAnim(defaultName(), 0);   // default: the eye animation, looping
   }
