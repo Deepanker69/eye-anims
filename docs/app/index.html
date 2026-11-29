@@ -49,7 +49,7 @@
     position:relative; background:var(--card); border:2px solid var(--line); border-top:6px solid var(--c);
     border-radius:20px; padding:16px; margin-bottom:16px; box-shadow:0 6px 0 var(--shadow); }
   .c-conn { --c:#6f95ff; } .c-wifi { --c:#19d3b0; } .c-anim { --c:#ff5fae; }
-  .c-set { --c:#ffb627; } .c-game { --c:#b08cff; } .c-log { --c:#8fa0c8; } .c-wid { --c:#4cc9f0; }
+  .c-set { --c:#ffb627; } .c-game { --c:#b08cff; } .c-log { --c:#8fa0c8; } .c-wid { --c:#4cc9f0; } .c-upl { --c:#ff8a5b; }
 
   button { font:inherit; font-weight:700; color:var(--text); background:transparent;
     border:2px solid var(--c); padding:10px 16px; border-radius:14px; cursor:pointer; min-height:46px;
@@ -101,6 +101,18 @@
   .wx .d { color:var(--muted); font-size:.88rem; }
   #cityResults { display:flex; flex-direction:column; gap:8px; margin-top:10px; }
   #cityResults button { text-align:left; }
+  .drop { border:3px dashed var(--line); border-radius:18px; padding:18px; text-align:center; margin-top:4px; }
+  .drop.over { border-color:var(--c); background:color-mix(in srgb, var(--c) 14%, transparent); }
+  #upPreview { width:100%; aspect-ratio:2/1; image-rendering:pixelated; background:#0a0e1c; border-radius:12px; border:3px solid var(--line); margin-top:12px; display:block; }
+  select { font:inherit; font-weight:700; color:var(--text); background:var(--bg); border:2px solid var(--line); border-radius:12px; padding:9px 10px; min-height:44px; width:100%; }
+  .opts { display:grid; grid-template-columns:1fr 1fr; gap:4px 12px; }
+  .opts label { margin:8px 0 3px; }
+  input.bad { border-color:var(--bad) !important; }
+  progress { width:100%; height:14px; accent-color:var(--c); margin-top:10px; }
+  .frow { display:flex; align-items:center; gap:8px; background:var(--bg); border-radius:12px; padding:6px 10px; }
+  .frow span { flex:1 1 auto; word-break:break-all; font-weight:700; }
+  .frow button { min-height:38px; padding:4px 12px; flex:0 0 auto; }
+  #upList { display:flex; flex-direction:column; gap:8px; margin-top:10px; }
   #log { height:150px; overflow:auto; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; color:var(--muted);
     background:var(--bg); border:2px solid var(--line); border-radius:14px; padding:10px; white-space:pre-wrap; }
   #log .tx { color:#7aa2ff; } #log .err { color:var(--bad); }
@@ -182,6 +194,37 @@
     <div class="anims" id="anims"><span class="sub">Connect to see the animations on your device.</span></div>
   </section>
 
+  <section class="card c-upl">
+    <h2><span class="ico">🖼️</span>My animations</h2>
+    <div class="drop" id="upDrop">
+      <button id="upPick" class="primary">📂 Choose a GIF, image or video</button>
+      <input id="upFile" type="file" accept="image/*,video/*" hidden>
+      <div class="sub" id="upFileName" style="margin-top:8px">…or drop a file here. Converted to 128×64 black &amp; white right in your browser.</div>
+    </div>
+    <canvas id="upPreview" width="128" height="64"></canvas>
+    <div class="sub" id="upStats" style="margin-top:8px">Pick a file to see a live preview of how it will look on the OLED.</div>
+    <div class="opts">
+      <div><label for="upFit">Fit</label><select id="upFit"><option value="contain">Fit inside</option><option value="cover">Fill (crop)</option><option value="stretch">Stretch</option></select></div>
+      <div><label for="upDither">Shading</label><select id="upDither"><option value="floyd">Smooth (dither)</option><option value="bayer">Pattern</option><option value="none">Sharp (no dither)</option></select></div>
+      <div><label for="upThresh">Brightness cut-off</label><input id="upThresh" type="range" min="20" max="235" value="128"></div>
+      <div><label for="upContrast">Contrast</label><input id="upContrast" type="range" min="50" max="250" value="100"></div>
+      <div><label for="upDelay">Frame delay (ms, 0 = auto)</label><input id="upDelay" type="number" min="0" max="2000" value="0" inputmode="numeric"></div>
+      <div><label for="upMax">Max frames</label><input id="upMax" type="number" min="1" max="400" value="120" inputmode="numeric"></div>
+    </div>
+    <label class="row" style="margin-top:12px;color:var(--text);font-size:1rem;gap:10px"><input id="upInvert" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto"> Invert (swap black and white)</label>
+    <label for="upName">Name on the device (letters, digits, - or _)</label>
+    <input id="upName" maxlength="20" autocomplete="off" placeholder="my_anim">
+    <div class="row" style="margin-top:12px">
+      <button id="upSend" class="primary" disabled>📤 Send to device</button>
+      <button id="upDownload" disabled>💾 Save .anim file</button>
+    </div>
+    <progress id="upBar" max="1" value="0" hidden></progress>
+    <h2 style="margin-top:18px"><span class="ico" style="width:30px;height:30px;font-size:1rem">💾</span>Stored on the device</h2>
+    <progress id="upStorage" max="1" value="0" style="margin-top:0"></progress>
+    <div class="sub" id="upStorageText"></div>
+    <div id="upList"></div>
+  </section>
+
   <section class="card c-wid">
     <h2><span class="ico">🕒</span>Clock &amp; weather</h2>
     <div class="wx" id="wxTile"><span class="big">🌡️</span><div><div class="t" id="wxTemp">--</div><div class="d" id="wxDesc">Connect to the device to see the weather.</div></div></div>
@@ -236,15 +279,20 @@
 <div id="toast" role="status"></div>
 
 <script src="protocol.js"></script>
+<script src="anim.js"></script>
+<script src="convert.js"></script>
 <script>
 (() => {
   const SVC = '7e5a0001-eb0b-4a6e-9c1e-3d1f5c0e1a01';
   const RXU = '7e5a0002-eb0b-4a6e-9c1e-3d1f5c0e1a01';
   const TXU = '7e5a0003-eb0b-4a6e-9c1e-3d1f5c0e1a01';
+  const UPU = '7e5a0004-eb0b-4a6e-9c1e-3d1f5c0e1a01';
   const $ = id => document.getElementById(id);
   const P = window.EyeProto;
 
   let dragging = false, settingTimer = null, wxAsked = false;
+  let up = null;
+  const bus = new EventTarget();
   let device = null, rx = null, tx = null, buf = '', chain = Promise.resolve(), poll = null, current = '';
   const dec = new TextDecoder();
 
@@ -293,10 +341,11 @@
     try { localStorage.setItem('eyebotPin', $('pin').value.trim()); } catch (e) {}
     toast('Unlocked 🔓');
     send('STATUS', true); send('LIST', true);
-    clearInterval(poll); poll = setInterval(() => send('STATUS', true), 4000);
+    clearInterval(poll); poll = setInterval(() => { if (window.EyeBridge && window.EyeBridge.polling !== false) send('STATUS', true); }, 4000);
   }
 
   function setConnected(on, name) {
+    bus.dispatchEvent(new CustomEvent('conn', { detail: on }));
     $('chip').className = 'chip ' + (on ? 'on' : 'off');
     $('chipText').textContent = on ? 'Connected' + (name ? ' · ' + name : '') : 'Disconnected';
     $('btnConnect').disabled = on;
@@ -333,6 +382,7 @@
   function handleLine(line) {
     const m = P.parseLine(line);
     if (!m) return;
+    bus.dispatchEvent(new CustomEvent('msg', { detail: m }));
     if (m.type !== 'status') log(line, m.type === 'err' ? 'err' : '');
     if (m.type === 'status') showStatus(m.data);
     else if (m.type === 'list') showList(m.names);
@@ -424,11 +474,12 @@
     } catch (e) { if (e.name !== 'NotFoundError') log('connect: ' + e.message, 'err'); return; }
     $('btnConnect').disabled = true; $('chipText').textContent = 'Connecting...';
     try {
-      device.addEventListener('gattserverdisconnected', () => { rx = tx = null; setConnected(false); log('disconnected', 'err'); toast('Disconnected'); });
+      device.addEventListener('gattserverdisconnected', () => { rx = tx = up = null; setConnected(false); log('disconnected', 'err'); toast('Disconnected'); });
       const server = await device.gatt.connect();
       const svc = await server.getPrimaryService(SVC);
       rx = await svc.getCharacteristic(RXU);
       tx = await svc.getCharacteristic(TXU);
+      try { up = await svc.getCharacteristic(UPU); } catch (e) { up = null; }
       await tx.startNotifications();
       tx.addEventListener('characteristicvaluechanged', onData);
       buf = ''; chain = Promise.resolve();
@@ -485,11 +536,18 @@
     $('btnRaw').onclick = sendRaw;
     $('raw').addEventListener('keydown', e => { if (e.key === 'Enter') sendRaw(); });
     function sendRaw() { const v = $('raw').value.trim(); if (v) { send(v); $('raw').value = ''; } }
+    window.EyeBridge = {
+      bus, send, toast, confetti, log, polling: true,
+      queue(fn) { const p = chain.then(fn); chain = p.catch(() => {}); return p; },
+      up: () => up, connected: () => !!rx,
+      pausePoll(pause) { this.polling = !pause; }
+    };
     setConnected(false);
     if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   }
   wire();
 })();
 </script>
+<script src="upload.js"></script>
 </body>
 </html>

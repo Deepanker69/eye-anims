@@ -22,6 +22,8 @@
     switch (head) {
       case 'STATUS': return { type: 'status', data: P.parseKeyVals(rest) };
       case 'LIST': return { type: 'list', names: rest.split(',').map(x => x.trim()).filter(Boolean) };
+      case 'ACK': return { type: 'ack', n: parseInt(rest, 10) || 0 };
+      case 'FILES': return { type: 'files', data: P.parseKeyVals(rest) };
       case 'WEATHER': return { type: 'weather', data: P.parseKeyVals(rest) };
       case 'TIME': return { type: 'time', data: P.parseKeyVals(rest), text: rest };
       case 'EVT': return { type: 'event', data: P.parseKeyVals(rest), raw: rest };

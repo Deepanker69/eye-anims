@@ -13,6 +13,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <time.h>
 #include <NimBLEDevice.h>
@@ -66,6 +67,52 @@ String locCity = "New Delhi";
 int tzOffset = 19800;                          // seconds from UTC, refreshed from the weather reply
 
 bool fetchWeather();
+
+// ---- your own animations: phone -> BLE -> flash (LittleFS) ----
+#define UP_RING 8192                       // bytes buffered between the BLE task and the main loop
+#define UP_MAX_NAME 20
+#define UP_MAX_BYTES 400000
+uint8_t upRing[UP_RING];
+volatile uint32_t upHead = 0, upTail = 0;  // head: written by the BLE task, tail: by the main loop
+volatile bool upActive = false, upAbortReq = false, upOverflow = false;
+String upName;
+uint32_t upSize = 0, upGot = 0, upCrc = 0, upLastAck = 0, upLastData = 0, upExpectCrc = 0;
+File upFile;
+bool upDeferred = false;       // finish the upload once the player has let go of the file
+String delPending = "";        // delete this file once the player has let go of it
+String playingLocalName = "";  // name of the animation the player is reading from flash right now
+
+struct ByteSrc {                       // bytes come from RAM (cloud download) or from a file in flash
+  const uint8_t *mem = nullptr;
+  size_t len = 0, pos = 0;
+  File f;
+  bool isFile = false;
+  uint8_t buf[256];
+  size_t bn = 0, bi = 0;
+  int next() {
+    if (!isFile) return pos < len ? mem[pos++] : -1;
+    if (bi >= bn) { bn = f.read(buf, sizeof buf); bi = 0; if (bn == 0) return -1; }
+    return buf[bi++];
+  }
+  void rewind() { if (isFile) { f.seek(8); bn = bi = 0; } else pos = 8; }
+};
+
+uint32_t crc32Update(uint32_t crc, const uint8_t *p, size_t n) {   // standard CRC-32 (same as zlib)
+  crc = ~crc;
+  while (n--) {
+    crc ^= *p++;
+    for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+  }
+  return ~crc;
+}
+bool validAnimName(const String &n) {
+  if (n.length() < 1 || n.length() > UP_MAX_NAME) return false;
+  for (size_t i = 0; i < n.length(); i++) {
+    char ch = n[i];
+    if (!(isAlphaNumeric(ch) || ch == '-' || ch == '_')) return false;
+  }
+  return true;
+}
 void startTime();
 bool timeOk();
 String weatherLine();
@@ -200,6 +247,46 @@ void handleCommand(String line, bool fromBle) {
       if (++badTries >= 5) { badTries = 0; lockUntil = millis() + 30000; }
       say("ERR bad pin");
     }
+  } else if (cmd == "UP") {
+    char nm[48]; unsigned long sz = 0, crc = 0;
+    if (sscanf(arg.c_str(), "%47s %lu %lx", nm, &sz, &crc) != 3) { say("ERR use: UP <name> <size> <crc32hex>"); }
+    else if (!validAnimName(String(nm))) { say("ERR name: 1-20 letters, digits, - or _"); }
+    else if (sz < 8 || sz > UP_MAX_BYTES) { say("ERR size must be 8.." + String(UP_MAX_BYTES)); }
+    else {
+      upAbortNow();
+      size_t freeB = LittleFS.totalBytes() - LittleFS.usedBytes();
+      String path = "/" + String(nm) + ".anim";
+      size_t credit = 0;
+      if (LittleFS.exists(path)) { File old = LittleFS.open(path, "r"); credit = old.size(); old.close(); }
+      if (sz + 8192 > freeB + credit) say("ERR no space (free " + String(freeB + credit) + " bytes)");
+      else {
+        upFile = LittleFS.open("/" + String(nm) + ".anim.part", "w");
+        if (!upFile) say("ERR cannot create file");
+        else {
+          upName = nm; upSize = sz; upExpectCrc = crc; upGot = 0; upCrc = 0; upLastAck = 0; upLastData = millis();
+          upHead = upTail = 0; upOverflow = false;
+          upActive = true;
+          say("OK up ready");
+        }
+      }
+    }
+  } else if (cmd == "UPABORT") {
+    upAbortNow(); say("OK upload aborted");
+  } else if (cmd == "FILES") {
+    String list = "";
+    File root = LittleFS.open("/");
+    for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+      String n = f.name();
+      if (n.endsWith(".anim")) { if (list.length()) list += ","; list += n.substring(0, n.length() - 5) + ":" + String((unsigned)f.size()); }
+    }
+    root.close();
+    say("FILES total=" + String((unsigned)LittleFS.totalBytes()) + " used=" + String((unsigned)LittleFS.usedBytes()) + " list=" + list);
+  } else if (cmd == "DELETE") {
+    if (!validAnimName(arg)) say("ERR bad name");
+    else if (!LittleFS.exists("/" + arg + ".anim")) say("ERR no such file");
+    else if (playingLocalName == arg) { delPending = arg; reqReload = true; say("OK deleted " + arg); }
+    else if (LittleFS.remove("/" + arg + ".anim")) { say("OK deleted " + arg); reqReload = true; }
+    else say("ERR delete failed");
   } else if (cmd == "SHOW") {
     arg.toLowerCase();
     if (arg == "clock") { reqWidget = 1; say("OK show clock"); }
@@ -248,7 +335,7 @@ void handleCommand(String line, bool fromBle) {
       else { pinCode = arg; prefs.putString("pin", pinCode); say("OK pin changed"); }
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST ";
@@ -312,7 +399,61 @@ void handleCommand(String line, bool fromBle) {
   else say("ERR unknown command (HELP)");
 }
 
+void upAbortNow() {
+  upActive = false;
+  if (upFile) { upFile.close(); }
+  LittleFS.remove("/" + upName + ".anim.part");
+  upHead = upTail = 0;
+}
+
+void mergeLocal();
+
+void finalizeUpload() {
+  String part = "/" + upName + ".anim.part", fin = "/" + upName + ".anim";
+  LittleFS.remove(fin);
+  if (!LittleFS.rename(part, fin)) { LittleFS.remove(part); say("ERR rename failed"); return; }
+  if (nameCount > 0) mergeLocal();
+  say("ACK " + String(upGot));
+  say("EVT upload=ok name=" + upName + " bytes=" + String(upGot));
+}
+
+// Called from the main loop: moves buffered bytes to flash and finishes / aborts the upload.
+void upService() {
+  if (upAbortReq) { upAbortReq = false; if (upActive) { upAbortNow(); Serial.println("upload aborted (disconnected)"); } return; }
+  if (!upActive) return;
+  if (upOverflow) { upAbortNow(); say("ERR upload overflow"); return; }
+  uint8_t tmp[256];
+  while (upTail != upHead && upGot < upSize) {
+    size_t n = 0;
+    uint32_t t = upTail;
+    while (t != upHead && n < sizeof tmp && upGot + n < upSize) { tmp[n++] = upRing[t]; t = (t + 1) % UP_RING; }
+    upTail = t;
+    if (upFile.write(tmp, n) != n) { upAbortNow(); say("ERR flash write failed (full?)"); return; }
+    upCrc = crc32Update(upCrc, tmp, n);
+    upGot += n;
+    upLastData = millis();
+    if (upGot - upLastAck >= 1024 && upGot < upSize) { upLastAck = upGot; say("ACK " + String(upGot)); }
+  }
+  if (upGot >= upSize) {
+    upFile.close();
+    upActive = false;
+    String part = "/" + upName + ".anim.part", fin = "/" + upName + ".anim";
+    if (upCrc != upExpectCrc) {
+      LittleFS.remove(part);
+      say("ERR upload crc mismatch");
+      return;
+    }
+    (void)fin;
+    if (playingLocalName == upName) { upDeferred = true; reqReload = true; }   // player has the file open: wait for it
+    else finalizeUpload();
+  } else if (millis() - upLastData > 10000) {
+    upAbortNow();
+    say("ERR upload timeout");
+  }
+}
+
 void service() {
+  upService();
   pollSerial();
   char b[CMD_LEN];
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
@@ -444,8 +585,23 @@ bool loadIndex() {
     start = end + 1;
   }
   nameCount = count;
+  mergeLocal();
   say("EVT anims=" + String(nameCount));
   return nameCount > 0;
+}
+
+// Adds animations stored on the board to the list (cloud ones keep their place).
+void mergeLocal() {
+  File root = LittleFS.open("/");
+  for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+    String n = f.name();
+    if (!n.endsWith(".anim")) continue;
+    n = n.substring(0, n.length() - 5);
+    bool dup = false;
+    for (int i = 0; i < nameCount; i++) if (names[i] == n) { dup = true; break; }
+    if (!dup && nameCount < MAX_ANIMS) names[nameCount++] = n;
+  }
+  root.close();
 }
 
 // ---------- clock + weather widgets ----------
@@ -702,51 +858,68 @@ void runWidget() {
 }
 
 // ---------- animation playback ----------
-bool decodeFrame(const uint8_t *data, size_t len, size_t &pos) {
+bool decodeFrame(ByteSrc &s) {
   int n = 0;
   while (n < FRAME_BYTES) {
-    if (pos >= len) return false;
-    uint8_t b = data[pos++];
+    int b = s.next();
+    if (b < 0) return false;
     if (b == 0) {
-      if (pos >= len) return false;
-      uint8_t run = data[pos++];
+      int run = s.next();
+      if (run < 0) return false;
       while (run-- && n < FRAME_BYTES) curFrame[n++] = 0;
-    } else curFrame[n++] = b;
+    } else curFrame[n++] = (uint8_t)b;
   }
   for (int i = 0; i < FRAME_BYTES; i++) prevFrame[i] ^= curFrame[i];
   return true;
 }
 
-// loops<=0: loop until interrupted
+// loops<=0: loop until interrupted. Animations stored on the board win over cloud ones with the same name.
 void playAnim(const String &name, int loops) {
   modeStr = "anim:" + name;
   playingName = name;
   showLines("Loading...", name.c_str());
-  size_t len;
-  uint8_t *data = download(String(BASE_URL) + "anims/" + name + ".anim", len);
-  if (!data) { showLines("Download failed", name.c_str()); waitService(1500); return; }
-  if (len < 8 || memcmp(data, "ANIM", 4) != 0) { free(data); showLines("Bad file", name.c_str()); waitService(1500); return; }
-  uint16_t frames = data[4] | (data[5] << 8);
-  uint16_t delayMs = data[6] | (data[7] << 8);
-  say("EVT playing=" + name + " frames=" + String(frames));
+  ByteSrc src;
+  uint8_t *data = nullptr;
+  uint8_t hdr[8];
+  String lpath = "/" + name + ".anim";
+  bool local = LittleFS.exists(lpath);
+  playingLocalName = "";
+  if (local) {
+    src.f = LittleFS.open(lpath, "r");
+    src.isFile = true;
+    if (!src.f || src.f.read(hdr, 8) != 8) { src.f.close(); showLines("Bad file", name.c_str()); waitService(1500); return; }
+  } else {
+    size_t len;
+    data = download(String(BASE_URL) + "anims/" + name + ".anim", len);
+    if (!data) { showLines("Download failed", name.c_str()); waitService(1500); return; }
+    if (len < 8) { free(data); showLines("Bad file", name.c_str()); waitService(1500); return; }
+    memcpy(hdr, data, 8);
+    src.mem = data; src.len = len;
+  }
+  auto cleanup = [&]() { if (data) free(data); if (src.isFile) src.f.close(); playingLocalName = ""; };
+  if (memcmp(hdr, "ANIM", 4) != 0) { cleanup(); showLines("Bad file", name.c_str()); waitService(1500); return; }
+  if (local) playingLocalName = name;
+  uint16_t frames = hdr[4] | (hdr[5] << 8);
+  uint16_t delayMs = hdr[6] | (hdr[7] << 8);
+  say("EVT playing=" + name + " frames=" + String(frames) + (local ? " src=board" : " src=cloud"));
 
   int done = 0;
   while (loops <= 0 || done < loops) {
     memset(prevFrame, 0, FRAME_BYTES);
-    size_t pos = 8;
+    src.rewind();
     for (uint16_t f = 0; f < frames; f++) {
       uint32_t t0 = millis();
-      if (!decodeFrame(data, len, pos)) break;
+      if (!decodeFrame(src)) break;
       display.clearDisplay();
       display.drawBitmap(0, 0, prevFrame, SCREEN_W, SCREEN_H, SSD1306_WHITE);
       display.display();
-      if (interrupted()) { free(data); return; }
+      if (interrupted()) { cleanup(); return; }
       long wait = (long)delayMs - (long)(millis() - t0);
       if (wait > 0) delay(wait);
     }
     done++;
   }
-  free(data);
+  cleanup();
 }
 
 // ---------- games ----------
@@ -1000,11 +1173,30 @@ void runMenu() {
 
 // ---------- Bluetooth ----------
 class ServerCb : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer *s, NimBLEConnInfo &info) override { bleConnected = true; bleAuthed = false; }
+  void onConnect(NimBLEServer *s, NimBLEConnInfo &info) override {
+    bleConnected = true;
+    bleAuthed = false;
+    s->updateConnParams(info.getConnHandle(), 12, 24, 0, 400);   // 15-30 ms interval, 4 s supervision timeout
+  }
   void onDisconnect(NimBLEServer *s, NimBLEConnInfo &info, int reason) override {
     bleConnected = false;
     bleAuthed = false;
+    upAbortReq = true;
     NimBLEDevice::startAdvertising();
+  }
+};
+
+class UpCb : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &info) override {
+    if (!bleAuthed || !upActive) return;
+    NimBLEAttValue v = c->getValue();
+    const uint8_t *d = v.data();
+    for (size_t i = 0; i < v.length(); i++) {
+      uint32_t nx = (upHead + 1) % UP_RING;
+      if (nx == upTail) { upOverflow = true; return; }
+      upRing[upHead] = d[i];
+      upHead = nx;
+    }
   }
 };
 
@@ -1032,6 +1224,8 @@ void startBLE() {
   NimBLECharacteristic *rx = svc->createCharacteristic(BLE_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   rx->setCallbacks(new RxCb());
   pTx = svc->createCharacteristic(BLE_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
+  NimBLECharacteristic *up = svc->createCharacteristic(BLE_UP_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  up->setCallbacks(new UpCb());
   svc->start();
 
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
@@ -1050,6 +1244,8 @@ bool setupDrawn = false;
 // returns true if a request was handled (loop should restart)
 bool handleRequests() {
   if (reqExit) reqExit = false;
+  if (upDeferred) { upDeferred = false; finalizeUpload(); }
+  if (delPending.length()) { LittleFS.remove("/" + delPending + ".anim"); delPending = ""; }
   if (reqMenu) {
     reqMenu = false;
     runMenu();
@@ -1093,6 +1289,15 @@ void setup() {
   if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
     Serial.println("SSD1306 not found");
     for (;;) delay(1000);
+  }
+  if (!LittleFS.begin(true)) Serial.println("LittleFS mount failed");
+  {
+    File root = LittleFS.open("/");
+    for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+      String n = f.name();
+      if (n.endsWith(".part")) { f.close(); LittleFS.remove("/" + n); }
+    }
+    root.close();
   }
   loadSettings();
   applySettings();
