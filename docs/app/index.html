@@ -49,7 +49,7 @@
     position:relative; background:var(--card); border:2px solid var(--line); border-top:6px solid var(--c);
     border-radius:20px; padding:16px; margin-bottom:16px; box-shadow:0 6px 0 var(--shadow); }
   .c-conn { --c:#6f95ff; } .c-wifi { --c:#19d3b0; } .c-anim { --c:#ff5fae; }
-  .c-set { --c:#ffb627; } .c-game { --c:#b08cff; } .c-log { --c:#8fa0c8; } .c-wid { --c:#4cc9f0; } .c-upl { --c:#ff8a5b; }
+  .c-set { --c:#ffb627; } .c-game { --c:#b08cff; } .c-log { --c:#8fa0c8; } .c-wid { --c:#4cc9f0; } .c-upl { --c:#ff8a5b; } .c-ota { --c:#6ee7b7; }
 
   button { font:inherit; font-weight:700; color:var(--text); background:transparent;
     border:2px solid var(--c); padding:10px 16px; border-radius:14px; cursor:pointer; min-height:46px;
@@ -264,6 +264,18 @@
     <button class="pad" id="pad" disabled>👆 TAP!</button>
     <div class="sub" style="margin-top:8px">Tap here or touch the sensor on the device. Hold the sensor to start/quit a game.</div>
     <div class="grid"><span>Best Flappy</span><span id="sBestF">-</span><span>Best Dino</span><span id="sBestD">-</span></div>
+  </section>
+
+  <section class="card c-ota">
+    <h2><span class="ico">🚀</span>Updates</h2>
+    <div class="grid" style="margin-top:0"><span>Firmware</span><span id="otaVer">-</span></div>
+    <div class="sub" id="otaMsg" style="margin-top:10px">Connect to check for updates. New firmware is checked for a valid signature before it is installed, and rolled back automatically if it fails to start.</div>
+    <progress id="otaBar" max="1" value="0" hidden></progress>
+    <div class="row" style="margin-top:12px">
+      <button id="otaCheck" class="primary" disabled>🔎 Check for updates</button>
+      <button id="otaInstall" disabled>⬇️ Install update</button>
+    </div>
+    <label class="row" style="margin-top:12px;color:var(--text);font-size:1rem;gap:10px"><input id="otaAuto" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> Update automatically (checks every few hours)</label>
   </section>
 
   <section class="card c-log">
@@ -549,5 +561,6 @@
 })();
 </script>
 <script src="upload.js"></script>
+<script src="update.js"></script>
 </body>
 </html>

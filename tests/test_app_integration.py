@@ -106,6 +106,38 @@ DRIVER = r"""
     window.EyeAnim.crc32 = origCrc;
     ok('nothing stored after the failed transfer', Object.keys(M.files).length === 0);
     ok('app recovers: send enabled again', await waitFor(() => !$('upSend').disabled));
+
+    // ---------------- updates card ----------------
+    ok('firmware version shown', $('otaVer').textContent.includes('v0.4.0'), $('otaVer').textContent);
+    ok('auto-update checkbox reflects the device', $('otaAuto').checked === true);
+    $('otaAuto').checked = false; $('otaAuto').onchange();
+    ok('toggling auto-update tells the device', await waitFor(() => M.autoupdate === false));
+    ok('install disabled until an update is known', $('otaInstall').disabled);
+    M.otaNewer = false; $('otaCheck').click();
+    ok('"latest version" message when up to date', await waitFor(() => /latest version/.test($('otaMsg').textContent)), $('otaMsg').textContent);
+    ok('install stays disabled when up to date', $('otaInstall').disabled);
+    M.otaNewer = true; $('otaCheck').click();
+    ok('new version announced', await waitFor(() => /Update available: 0\.4\.1/.test($('otaMsg').textContent)), $('otaMsg').textContent);
+    ok('install enabled', await waitFor(() => !$('otaInstall').disabled));
+    // a failing update (bad signature) shows the reason and recovers
+    M.otaError = 'signature invalid';
+    $('otaInstall').click();
+    ok('failed update shows the reason', await waitFor(() => /Update failed: signature invalid/.test($('otaMsg').textContent)), $('otaMsg').textContent);
+    ok('progress bar hidden after failure', $('otaBar').hidden === true);
+    ok('can retry after failure', await waitFor(() => !$('otaInstall').disabled));
+    // a good update: progress, done, device restarts (disconnect)
+    M.otaError = null;
+    $('otaInstall').click();
+    ok('progress bar appears and advances', await waitFor(() => !$('otaBar').hidden && $('otaBar').value >= 0.25, 5000), $('otaBar').value);
+    ok('device receives the UPDATE command', M.commands.includes('UPDATE'));
+    ok('app notices the restart (disconnected)', await waitFor(() => $('chipText').textContent === 'Disconnected', 8000), $('chipText').textContent);
+    ok('restart message shown', /restart|Reconnect|Installed/i.test($('otaMsg').textContent), $('otaMsg').textContent);
+    ok('update controls disabled while disconnected', $('otaCheck').disabled && $('otaInstall').disabled);
+    // reconnect: PIN is remembered, so it unlocks by itself
+    $('btnConnect').click();
+    ok('reconnects after the restart', await waitFor(() => $('chipText').textContent.startsWith('Connected'), 8000));
+    ok('unlocks again with the saved PIN', await waitFor(() => M.authed, 5000));
+    ok('version shown again after reconnect', await waitFor(() => $('otaVer').textContent.includes('v0.4.0'), 6000));
   } catch (e) { ok('driver crashed', false, e && e.stack || e); }
   await fetch('/result', { method: 'POST', body: JSON.stringify(checks) });
 })();
@@ -135,7 +167,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send((ROOT / "tests" / "mock_device.js").read_bytes(), "text/javascript")
         elif p == "/driver.js":
             self.send(DRIVER.encode(), "text/javascript")
-        elif p in ("/protocol.js", "/anim.js", "/convert.js", "/upload.js", "/manifest.webmanifest", "/icon.svg"):
+        elif p in ("/protocol.js", "/anim.js", "/convert.js", "/upload.js", "/update.js", "/manifest.webmanifest", "/icon.svg"):
             ct = "text/javascript" if p.endswith(".js") else ("image/svg+xml" if p.endswith(".svg") else "application/json")
             self.send((APP / p[1:]).read_bytes(), ct)
         else:

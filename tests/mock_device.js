@@ -5,7 +5,7 @@
         TX = '7e5a0003-eb0b-4a6e-9c1e-3d1f5c0e1a01', UP = '7e5a0004-eb0b-4a6e-9c1e-3d1f5c0e1a01';
   const state = window.__mock = {
     authed: false, pin: '102608', files: {}, up: null, uploads: [], commands: [], played: [], maxWriteLen: 0, chunks: 0,
-    hasUpload: true
+    hasUpload: true, autoupdate: true, otaError: null, otaNewer: true
   };
   const txListeners = [];
   let rxBuf = '';
@@ -35,12 +35,25 @@
     }
     if (!state.authed) return notify('ERR locked: send AUTH <pin>');
     switch (cmd) {
-      case 'STATUS': return notify('STATUS v=0.3.0 wifi=1 ssid=Mock Net ip=1.2.3.4 rssi=-50 mode=anim:a anims=3 default=a city=Pune bright=255 flip=0 loops=2 touch=0 best_flappy=0 best_dino=0 heap=100000 up=5');
+      case 'STATUS': return notify('STATUS v=0.4.0 wifi=1 ssid=Mock Net ip=1.2.3.4 rssi=-50 mode=anim:a anims=3 default=a city=Pune bright=255 flip=0 loops=2 touch=0 best_flappy=0 best_dino=0 heap=100000 up=5 autoupdate=' + (state.autoupdate ? 1 : 0) + ' part=app0 ota=valid');
       case 'LIST': return notify('LIST a,b,' + Object.keys(state.files).join(','));
       case 'FILES': return notify(filesLine());
       case 'WEATHER': return notify('WEATHER temp=31.2 feels=33.0 code=0 hum=40 wind=9.4 hi=35.1 lo=24.0 day=1 city=Pune');
       case 'PLAY': state.played.push(arg); return notify('OK play ' + arg);
       case 'DELETE': if (state.files[arg]) { delete state.files[arg]; return notify('OK deleted ' + arg); } return notify('ERR no such file');
+      case 'SET': {
+        const mm = /^autoupdate (\d)$/.exec(arg);
+        if (mm) { state.autoupdate = mm[1] === '1'; return notify('OK autoupdate ' + mm[1]); }
+        return notify('OK');
+      }
+      case 'UPDATE': {
+        if (arg.toUpperCase() === 'CHECK') return notify('UPDATE current=0.4.0 available=' + (state.otaNewer ? '0.4.1' : '0.4.0') + ' newer=' + (state.otaNewer ? 1 : 0));
+        if (state.otaError) { notify('OK updating'); return setTimeout(() => notify('ERR ota ' + state.otaError), 50); }
+        notify('OK updating');
+        const steps = ['EVT ota=start version=0.4.1 size=1461856', 'EVT ota=progress pct=25', 'EVT ota=progress pct=50', 'EVT ota=progress pct=75', 'EVT ota=done version=0.4.1'];
+        steps.forEach((s, i) => setTimeout(() => notify(s), 80 * (i + 1)));
+        return setTimeout(() => { state.rebooted = true; device.gatt.disconnect(); }, 80 * steps.length + 300);
+      }
       case 'UPABORT': state.up = null; return notify('OK upload aborted');
       case 'UP': {
         const m = /^(\S+) (\d+) ([0-9a-f]+)$/i.exec(arg);
@@ -95,7 +108,7 @@
   const listeners = {};
   const device = {
     name: 'EyeBot-TEST',
-    gatt: { connected: false, connect: async () => { device.gatt.connected = true; return server; }, disconnect() { device.gatt.connected = false; (listeners.gattserverdisconnected || []).forEach(f => f()); } },
+    gatt: { connected: false, connect: async () => { device.gatt.connected = true; state.authed = false; rxBuf = ''; state.up = null; return server; }, disconnect() { device.gatt.connected = false; (listeners.gattserverdisconnected || []).forEach(f => f()); } },
     addEventListener: (ev, f) => { (listeners[ev] = listeners[ev] || []).push(f); }
   };
   Object.defineProperty(navigator, 'bluetooth', { value: { requestDevice: async () => device }, configurable: true });

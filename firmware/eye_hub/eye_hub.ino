@@ -81,6 +81,7 @@ bool otaValidated = false;          // new firmware marked "good" only after it 
 uint32_t lastOtaCheck = 0;
 bool otaRun(const String &path, bool apply);
 String otaState();
+void otaTick();
 
 // ---- your own animations: phone -> BLE -> flash (LittleFS) ----
 #define UP_RING 8192                       // bytes buffered between the BLE task and the main loop
@@ -488,6 +489,7 @@ void upService() {
 
 void service() {
   upService();
+  otaTick();   // runs from every loop that services commands, not just loop(): the player never returns to loop()
   pollSerial();
   char b[CMD_LEN];
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
@@ -1502,7 +1504,6 @@ void setup() {
 
 void loop() {
   interrupted();
-  otaTick();
   if (handleRequests()) return;
 
   if (!haveCreds()) {

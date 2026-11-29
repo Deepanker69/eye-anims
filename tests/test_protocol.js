@@ -57,6 +57,14 @@ t('wifiCommand validation', () => {
   assert.throws(() => P.wifiCommand('a\nb', 'x'));
   assert.strictEqual(P.wifiCommand('Home', 'p|w with | bars'), 'WIFI Home|p|w with | bars');
 });
+t('UPDATE / ACK / FILES lines', () => {
+  const u = P.parseLine('UPDATE current=0.4.0 available=0.4.1 newer=1');
+  assert.strictEqual(u.type, 'update'); assert.strictEqual(u.data.available, '0.4.1'); assert.strictEqual(u.data.newer, '1');
+  assert.strictEqual(P.parseLine('ACK 4096').n, 4096);
+  const f = P.parseLine('FILES total=983040 used=12288 list=a:100,b:2570');
+  assert.strictEqual(f.type, 'files'); assert.strictEqual(f.data.list, 'a:100,b:2570'); assert.strictEqual(P.parseLine('FILES total=1 used=0 list=').data.list, '');
+  assert.strictEqual(P.parseLine('EVT ota=progress pct=40').data.pct, '40');
+});
 t('WEATHER / TIME lines', () => {
   const m = P.parseLine('WEATHER temp=31.2 feels=33.0 code=0 hum=40 wind=9.4 hi=35.1 lo=24.0 day=1 city=New Delhi');
   assert.strictEqual(m.type, 'weather');
