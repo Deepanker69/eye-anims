@@ -203,6 +203,5 @@
     else if (m.type === 'ok' && m.text === 'auth') { B.send('FILES', true); refreshButtons(); }
     else if (m.type === 'ok' && /^deleted/.test(m.text)) B.send('FILES', true);
   });
-  if (B.http) status('Sending animations needs Bluetooth for now (Chrome on Android/PC, or Bluefy on iPhone). Preview and “Save .anim file” still work here.');
   refreshButtons();
 })();

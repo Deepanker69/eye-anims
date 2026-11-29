@@ -16,9 +16,6 @@
 #include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <time.h>
-#include <WebServer.h>
-#include <DNSServer.h>
-#include <ESPmDNS.h>
 #include <Update.h>
 #include <mbedtls/sha256.h>
 #include <mbedtls/pk.h>
@@ -85,21 +82,6 @@ uint32_t lastOtaCheck = 0;
 bool otaRun(const String &path, bool apply);
 String otaState();
 void otaTick();
-
-// ---- Wi-Fi control (for phones without Web Bluetooth, e.g. iPhone Safari) ----
-#define OUT_LINES 40
-String outbox[OUT_LINES];            // the last device messages, polled by web clients
-uint32_t outSeq = 0;                 // number of messages ever produced
-WebServer web(80);
-DNSServer dnsSrv;
-bool apOn = false, webStarted = false, mdnsOn = false;
-uint32_t apUntil = 0, lastMdnsTry = 0;
-String webKeys[4];                   // session keys handed out after a correct PIN
-int webKeyNext = 0;
-String hostName;                     // eyebot-xxxx  ->  http://eyebot-xxxx.local
-void startAP();
-void stopAP();
-void webTick();
 
 // ---- your own animations: phone -> BLE -> flash (LittleFS) ----
 #define UP_RING 8192                       // bytes buffered between the BLE task and the main loop
@@ -169,8 +151,6 @@ static bool take(bool &f) { bool r = f; f = false; return r; }
 // ---------- output helpers ----------
 void say(const String &s) {
   Serial.println(s);
-  outbox[outSeq % OUT_LINES] = s.length() > 400 ? s.substring(0, 400) : s;
-  outSeq++;
   bool allow = bleAuthed || s.startsWith("ERR") || s == "OK auth" || s == "OK locked" || s == "PONG";
   if (bleConnected && pTx && allow) {
     String m = s + "\n";
@@ -254,8 +234,6 @@ void sendStatus() {
   s += " autoupdate=" + String(autoUpdate ? 1 : 0);
   s += " part=" + String(esp_ota_get_running_partition()->label);
   s += " ota=" + otaState();
-  s += " host=" + hostName + ".local";
-  s += " ap=" + String(apOn ? 1 : 0);
   s += " bright=" + String(brightness);
   s += " flip=" + String(flipScreen ? 1 : 0);
   s += " loops=" + String(loopsPerAnim);
@@ -376,9 +354,6 @@ void handleCommand(String line, bool fromBle) {
       wx.valid = false; wx.lastTry = 0;
       say("OK loc " + clean);
     }
-  } else if (cmd == "AP") {
-    if (arg == "0") { stopAP(); say("OK ap off"); }
-    else { startAP(); say("OK ap on"); }
   } else if (cmd == "LOCK") {
     say("OK locked");
     bleAuthed = false;
@@ -391,7 +366,7 @@ void handleCommand(String line, bool fromBle) {
       else { pinCode = arg; prefs.putString("pin", pinCode); say("OK pin changed"); }
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UPDATE [CHECK] AP [0] UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10|autoupdate 0-1> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UPDATE [CHECK] UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10|autoupdate 0-1> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST ";
@@ -514,7 +489,6 @@ void upService() {
 
 void service() {
   upService();
-  webTick();
   otaTick();   // runs from every loop that services commands, not just loop(): the player never returns to loop()
   pollSerial();
   char b[CMD_LEN];
@@ -567,8 +541,7 @@ bool connectWiFi() {
   String ssid = prefs.getString("ssid", ""), pass = prefs.getString("pass", "");
   modeStr = "wifi";
   showLines("Connecting WiFi...", ssid.c_str());
-  WiFi.mode(apOn ? WIFI_AP_STA : WIFI_STA);
-  WiFi.setHostname(hostName.c_str());
+  WiFi.mode(WIFI_STA);
   WiFi.setTxPower(WIFI_POWER_8_5dBm);  // many C3 Super Minis fail to join at full power
   WiFi.begin(ssid.c_str(), pass.c_str());
   uint32_t t0 = millis();
@@ -1355,13 +1328,13 @@ void drawMenu(int sel, const char *const *items, int n) {
 
 void showInfo() {
   String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("no WiFi");
-  showLines("EyeBot " FW_VERSION, (hostName + ".local").c_str(), (String("PIN: ") + pinCode).c_str(), ip.c_str());
+  showLines("EyeBot " FW_VERSION, bleName.c_str(), (String("PIN: ") + pinCode).c_str(), ip.c_str());
   waitService(6000);
 }
 
 void runMenu() {
-  static const char *const items[] = {"Eyes (default)", "All animations", "Clock", "Weather", "Flappy", "Dino run", "Info", "Hotspot"};
-  const int n = 8;
+  static const char *const items[] = {"Eyes (default)", "All animations", "Clock", "Weather", "Flappy", "Dino run", "Info"};
+  const int n = 7;
   modeStr = "menu";
   say("EVT mode=menu");
   int sel = 0;
@@ -1385,176 +1358,12 @@ void runMenu() {
         case 4: reqGame = 1; break;
         case 5: reqGame = 2; break;
         case 6: showInfo(); break;
-        case 7:
-          startAP();
-          showLines("Hotspot ON", bleName.c_str(), (String("pw eyebot") + pinCode).c_str(), "then 192.168.4.1");
-          waitService(8000);
-          break;
       }
       return;
     }
     delay(15);
   }
   modeStr = "anim";   // timed out: keep whatever was playing
-}
-
-// ---------- Wi-Fi control: web server, setup hotspot, mDNS ----------
-// iPhone Safari cannot do Web Bluetooth, so the board also speaks the same commands over HTTP on your Wi-Fi:
-//   http://eyebot-xxxx.local  -> small page that loads the full app; /auth (PIN) -> key; /cmd; /poll.
-// With no Wi-Fi saved the board opens its own hotspot with a setup page (captive portal).
-static const char SHELL_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>EyeBot</title></head>
-<body style="font:17px system-ui,sans-serif;background:#140f2e;color:#fff;text-align:center;padding:40px 20px"><div id=m>Loading EyeBot...</div>
-<script>
-window.EYEBOT_HTTP=true;
-var APP='https://deepanker69.github.io/eye-anims/app/';
-fetch(APP+'index.html').then(function(r){return r.text()}).then(function(t){
- t=t.replace('<head>','<head><base href="'+APP+'">');
- document.open();document.write(t);document.close();
-}).catch(function(){document.getElementById('m').innerHTML='Could not load the app. Your phone needs internet access (the robot only needs Wi-Fi).'});
-</script></body></html>)HTML";
-
-static const char PORTAL_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>EyeBot setup</title>
-<style>body{font:17px system-ui,sans-serif;background:#140f2e;color:#fff;margin:0;padding:22px}h1{background:linear-gradient(90deg,#ff4fa3,#ffb627,#19d3b0);-webkit-background-clip:text;background-clip:text;color:transparent}
-input,button,select{font:inherit;width:100%;padding:13px;border-radius:12px;border:2px solid #3a2f78;background:#1d1745;color:#fff;margin:6px 0;box-sizing:border-box}button{background:#ffb627;color:#1a1030;font-weight:800;border:0}small{color:#b4acd9}</style></head><body>
-<h1>EyeBot Wi-Fi setup</h1><p>Choose your home Wi-Fi (2.4 GHz). The robot saves it and joins it.</p>
-<select id=n onchange="s.value=this.value"><option value="">Scanning...</option></select>
-<form method=post action=/wifi><input id=s name=ssid placeholder="Wi-Fi name" autocapitalize=off autocorrect=off required><input name=pass type=password placeholder="Password"><button>Save and connect</button></form>
-<small>Afterwards, put your phone back on your normal Wi-Fi and open <b>http://HOST.local</b></small>
-<script>fetch('/scan').then(function(r){return r.json()}).then(function(a){n.innerHTML='<option value="">Choose a network...</option>'+a.map(function(x){return '<option>'+x.replace(/&/g,'&amp;').replace(/</g,'&lt;')+'</option>'}).join('')}).catch(function(){n.style.display='none'})</script></body></html>)HTML";
-
-static const char DONE_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>EyeBot</title></head>
-<body style="font:17px system-ui,sans-serif;background:#140f2e;color:#fff;padding:30px"><h2>Saved!</h2><p>The robot is joining your Wi-Fi now (about 20 seconds).</p>
-<p>Put your phone back on your normal Wi-Fi, then open <b>http://HOST.local</b> in Safari. The PIN is on the robot's screen.</p></body></html>)HTML";
-
-bool webKeyOk() {
-  String k = web.header("X-Key");
-  if (k.length() < 16) return false;
-  for (int i = 0; i < 4; i++) if (webKeys[i].length() && webKeys[i] == k) return true;
-  return false;
-}
-
-String jsonEsc(const String &in) {
-  String o;
-  for (size_t i = 0; i < in.length(); i++) { char ch = in[i]; if (ch == '"' || ch == '\\') { o += '\\'; o += ch; } else if (ch >= 32 && ch < 127) o += ch; }
-  return o;
-}
-
-void captiveRedirect() { web.sendHeader("Location", "http://192.168.4.1/setup"); web.send(302, "text/plain", ""); }
-
-void setupWeb() {
-  static const char *hdrs[] = {"X-Key"};
-  web.collectHeaders(hdrs, 1);
-  web.on("/", HTTP_GET, []() {
-    if (apOn && !haveCreds()) { captiveRedirect(); return; }
-    web.sendHeader("Cache-Control", "no-store");
-    web.send(200, "text/html", FPSTR(SHELL_HTML));
-  });
-  web.on("/setup", HTTP_GET, []() {
-    String p = FPSTR(PORTAL_HTML);
-    p.replace("HOST", hostName);
-    web.send(200, "text/html", p);
-  });
-  web.on("/scan", HTTP_GET, []() {
-    int n = WiFi.scanNetworks();
-    String j = "[", seen = "|";
-    int added = 0;
-    for (int i = 0; i < n && added < 20; i++) {
-      String id = WiFi.SSID(i);
-      if (!id.length() || seen.indexOf("|" + id + "|") >= 0) continue;
-      seen += id + "|";
-      if (added++) j += ",";
-      j += "\"" + jsonEsc(id) + "\"";
-    }
-    WiFi.scanDelete();
-    web.send(200, "application/json", j + "]");
-  });
-  web.on("/wifi", HTTP_POST, []() {
-    String ssid = web.arg("ssid"), pass = web.arg("pass");
-    if (!ssid.length() || ssid.length() > 32 || pass.length() > 63) { web.send(400, "text/plain", "Bad Wi-Fi name or password"); return; }
-    prefs.putString("ssid", ssid);
-    prefs.putString("pass", pass);
-    reqWifi = true;
-    apUntil = millis() + 90000UL;      // keep the hotspot a little longer so this page can finish loading
-    String p = FPSTR(DONE_HTML);
-    p.replace("HOST", hostName);
-    web.send(200, "text/html", p);
-  });
-  web.on("/auth", HTTP_POST, []() {
-    if (millis() < lockUntil) { web.send(429, "text/plain", "too many tries"); return; }
-    String pin = web.arg("plain");
-    pin.trim();
-    if (pin != pinCode) {
-      if (++badTries >= 5) { badTries = 0; lockUntil = millis() + 30000; }
-      web.send(403, "text/plain", "bad pin");
-      return;
-    }
-    badTries = 0;
-    char k[17];
-    snprintf(k, sizeof k, "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
-    webKeys[webKeyNext++ % 4] = k;
-    web.sendHeader("Cache-Control", "no-store");
-    web.send(200, "application/json", String("{\"key\":\"") + k + "\",\"seq\":" + String(outSeq) + "}");
-  });
-  web.on("/cmd", HTTP_POST, []() {
-    if (!webKeyOk()) { web.send(401, "text/plain", "no key"); return; }
-    String body = web.arg("plain");
-    body.trim();
-    if (!body.length() || body.length() > 150) { web.send(400, "text/plain", "bad command"); return; }
-    pushCmd(body, 'W');
-    web.sendHeader("Cache-Control", "no-store");
-    web.send(200, "application/json", String("{\"seq\":") + String(outSeq) + "}");
-  });
-  web.on("/poll", HTTP_GET, []() {
-    if (!webKeyOk()) { web.send(401, "text/plain", "no key"); return; }
-    uint32_t since = (uint32_t)web.arg("since").toInt();
-    if (since > outSeq) since = outSeq;
-    if (outSeq - since > OUT_LINES) since = outSeq - OUT_LINES;
-    String b = "SEQ " + String(outSeq) + "\n";
-    for (uint32_t i = since; i < outSeq; i++) b += outbox[i % OUT_LINES] + "\n";
-    web.sendHeader("Cache-Control", "no-store");
-    web.send(200, "text/plain", b);
-  });
-  web.onNotFound([]() {
-    if (apOn) captiveRedirect();       // phones probe well-known URLs: send them to the setup page
-    else web.send(404, "text/plain", "not found");
-  });
-  web.begin();
-  webStarted = true;
-}
-
-void startAP() {
-  apUntil = millis() + 600000UL;       // 10 minutes (it also stays while there is no Wi-Fi)
-  if (apOn) return;
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(bleName.c_str(), (String("eyebot") + pinCode).c_str());
-  dnsSrv.start(53, "*", WiFi.softAPIP());
-  apOn = true;
-  say("EVT ap=on ssid=" + bleName);
-}
-
-void stopAP() {
-  if (!apOn) return;
-  dnsSrv.stop();
-  WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_STA);
-  apOn = false;
-  say("EVT ap=off");
-}
-
-void webTick() {
-  if (!webStarted && (apOn || WiFi.status() == WL_CONNECTED)) setupWeb();   // the network stack must be up first
-  if (webStarted) web.handleClient();
-  if (apOn) {
-    dnsSrv.processNextRequest();
-    if (WiFi.status() == WL_CONNECTED && millis() > apUntil) stopAP();
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    if (!mdnsOn && millis() - lastMdnsTry > 5000) {
-      lastMdnsTry = millis();
-      mdnsOn = MDNS.begin(hostName.c_str());
-      if (mdnsOn) MDNS.addService("http", "tcp", 80);
-    }
-  } else if (mdnsOn) { MDNS.end(); mdnsOn = false; }
 }
 
 // ---------- Bluetooth ----------
@@ -1695,8 +1504,6 @@ void setup() {
   pinCode = prefs.getString("pin", "");
   if (!pinCode.length()) { pinCode = String(random(100000, 1000000)); prefs.putString("pin", pinCode); }
   startBLE();
-  hostName = bleName;
-  hostName.toLowerCase();
   showLines("EyeBot " FW_VERSION, bleName.c_str(), (String("PIN: ") + pinCode).c_str());
   Serial.println("EyeBot " FW_VERSION " ready, BLE name " + bleName);
   delay(3000);
@@ -1708,12 +1515,11 @@ void loop() {
 
   if (!haveCreds()) {
     modeStr = "setup";
-    if (!apOn) startAP();   // no Wi-Fi yet: open the setup hotspot so an iPhone can configure it too
     static bool shownAuthed = false;
     if (!setupDrawn || shownAuthed != bleAuthed) {
       shownAuthed = bleAuthed;
       if (bleAuthed) showLines("WiFi not set up", "App unlocked!", "Enter your WiFi in", "the app");
-      else showLines("WiFi not set up", (String("PIN ") + pinCode).c_str(), (String("Hotspot ") + bleName).c_str(), (String("pw eyebot") + pinCode).c_str());
+      else showLines("WiFi not set up", "Open the EyeBot app", bleName.c_str(), (String("PIN ") + pinCode).c_str());
       setupDrawn = true;
     }
     waitService(100);
