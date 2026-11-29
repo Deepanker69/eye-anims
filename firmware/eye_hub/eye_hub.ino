@@ -1447,7 +1447,7 @@ void setupWeb() {
   web.on("/", HTTP_GET, []() {
     if (apOn && !haveCreds()) { captiveRedirect(); return; }
     web.sendHeader("Cache-Control", "no-store");
-    web.send_P(200, "text/html", SHELL_HTML);
+    web.send(200, "text/html", FPSTR(SHELL_HTML));
   });
   web.on("/setup", HTTP_GET, []() {
     String p = FPSTR(PORTAL_HTML);

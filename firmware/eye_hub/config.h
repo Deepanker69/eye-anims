@@ -3,7 +3,7 @@
 // Wi-Fi credentials are NOT stored in code any more: the phone app sends them
 // over Bluetooth and the device keeps them in flash (NVS).
 
-#define FW_VERSION   "0.5.0"
+#define FW_VERSION   "0.5.1"
 
 // Where animations live. Must end with a slash.
 #define BASE_URL     "https://deepanker69.github.io/eye-anims/"
