@@ -16,6 +16,11 @@
 #include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include <Update.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/pk.h>
+#include <esp_ota_ops.h>
+#include "ota_key.h"
 #include <NimBLEDevice.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -67,6 +72,15 @@ String locCity = "New Delhi";
 int tzOffset = 19800;                          // seconds from UTC, refreshed from the weather reply
 
 bool fetchWeather();
+
+// ---- over-the-air updates (signed) ----
+String reqOta = "";                 // manifest path to check / apply, set by commands or the auto-updater
+bool reqOtaApply = false;
+bool autoUpdate = true;             // check for updates by itself (setting)
+bool otaValidated = false;          // new firmware marked "good" only after it ran fine for a while
+uint32_t lastOtaCheck = 0;
+bool otaRun(const String &path, bool apply);
+String otaState();
 
 // ---- your own animations: phone -> BLE -> flash (LittleFS) ----
 #define UP_RING 8192                       // bytes buffered between the BLE task and the main loop
@@ -196,6 +210,7 @@ void loadSettings() {
   brightness = prefs.getInt("bright", 255);
   flipScreen = prefs.getBool("flip", false);
   loopsPerAnim = prefs.getInt("loops", 2);
+  autoUpdate = prefs.getBool("autoupd", true);
 }
 
 String defaultName() {
@@ -215,6 +230,9 @@ void sendStatus() {
   s += " anims=" + String(nameCount);
   s += " default=" + defaultName();
   s += " city=" + locCity;
+  s += " autoupdate=" + String(autoUpdate ? 1 : 0);
+  s += " part=" + String(esp_ota_get_running_partition()->label);
+  s += " ota=" + otaState();
   s += " bright=" + String(brightness);
   s += " flip=" + String(flipScreen ? 1 : 0);
   s += " loops=" + String(loopsPerAnim);
@@ -247,6 +265,18 @@ void handleCommand(String line, bool fromBle) {
       if (++badTries >= 5) { badTries = 0; lockUntil = millis() + 30000; }
       say("ERR bad pin");
     }
+  } else if (cmd == "UPDATE") {
+    String path = "firmware/manifest.json";
+    bool apply = true;
+    if (arg.equalsIgnoreCase("CHECK")) apply = false;
+    else if (arg.length()) {
+      bool okPath = arg.length() < 60 && arg.indexOf("..") < 0 && arg[0] != '/';
+      for (size_t i = 0; i < arg.length() && okPath; i++) { char ch = arg[i]; if (!(isAlphaNumeric(ch) || ch == '_' || ch == '-' || ch == '.' || ch == '/')) okPath = false; }
+      if (!okPath) { say("ERR bad manifest path"); return; }
+      path = arg;
+    }
+    if (WiFi.status() != WL_CONNECTED) say("ERR no Wi-Fi");
+    else { reqOta = path; reqOtaApply = apply; say(apply ? "OK updating" : "OK checking"); }
   } else if (cmd == "UP") {
     char nm[48]; unsigned long sz = 0, crc = 0;
     if (sscanf(arg.c_str(), "%47s %lu %lx", nm, &sz, &crc) != 3) { say("ERR use: UP <name> <size> <crc32hex>"); }
@@ -335,7 +365,7 @@ void handleCommand(String line, bool fromBle) {
       else { pinCode = arg; prefs.putString("pin", pinCode); say("OK pin changed"); }
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UPDATE [CHECK] UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10|autoupdate 0-1> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST ";
@@ -361,6 +391,10 @@ void handleCommand(String line, bool fromBle) {
       flipScreen = val.toInt() != 0;
       prefs.putBool("flip", flipScreen); applySettings();
       say("OK flip " + String(flipScreen ? 1 : 0));
+    } else if (key == "autoupdate") {
+      autoUpdate = val.toInt() != 0;
+      prefs.putBool("autoupd", autoUpdate);
+      say("OK autoupdate " + String(autoUpdate ? 1 : 0));
     } else if (key == "loops") {
       loopsPerAnim = constrain(val.toInt(), 1, 10);
       prefs.putInt("loops", loopsPerAnim);
@@ -459,7 +493,7 @@ void service() {
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
 }
 
-bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes || reqWidget; }
+bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length(); }
 
 // ---------- touch ----------
 void touchUpdate() {
@@ -857,6 +891,158 @@ void runWidget() {
   }
 }
 
+// ---------- over-the-air updates ----------
+// A release = firmware .bin + manifest.json {version, bin, size, sha256, sig}. The board downloads the .bin into the
+// spare app slot, checks its SHA-256 and an ECDSA (P-256) signature made with the private key that only the owner holds,
+// and only then switches slots. If the new firmware crashes before it confirms itself, the bootloader rolls back.
+
+extern "C" bool verifyRollbackLater() { return true; }   // we confirm the new firmware ourselves (see otaTick)
+
+String otaState() {
+  esp_ota_img_states_t st;
+  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK) {
+    if (st == ESP_OTA_IMG_PENDING_VERIFY) return "pending";
+    if (st == ESP_OTA_IMG_VALID) return "valid";
+    if (st == ESP_OTA_IMG_NEW) return "new";
+  }
+  return otaValidated ? "valid" : "unknown";
+}
+
+int cmpVersion(const String &a, const String &b) {   // "1.2.3" vs "1.10.0"
+  int x[3] = {0, 0, 0}, y[3] = {0, 0, 0};
+  sscanf(a.c_str(), "%d.%d.%d", &x[0], &x[1], &x[2]);
+  sscanf(b.c_str(), "%d.%d.%d", &y[0], &y[1], &y[2]);
+  for (int i = 0; i < 3; i++) if (x[i] != y[i]) return x[i] > y[i] ? 1 : -1;
+  return 0;
+}
+
+static int hexVal(char ch) { if (ch >= '0' && ch <= '9') return ch - '0'; if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10; if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10; return -1; }
+static size_t fromHex(const String &h, uint8_t *out, size_t max) {
+  if (h.length() % 2) return 0;
+  size_t n = h.length() / 2;
+  if (n > max) return 0;
+  for (size_t i = 0; i < n; i++) { int a = hexVal(h[2 * i]), b = hexVal(h[2 * i + 1]); if (a < 0 || b < 0) return 0; out[i] = (a << 4) | b; }
+  return n;
+}
+
+void otaScreen(const char *l1, int pct) {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 8); display.print(l1);
+  if (pct >= 0) {
+    display.drawRect(0, 30, 128, 12, SSD1306_WHITE);
+    display.fillRect(2, 32, (124 * pct) / 100, 8, SSD1306_WHITE);
+    display.setCursor(0, 48); display.print(String(pct) + "%  keep power on");
+  }
+  display.display();
+}
+
+bool otaFail(const String &why) { say("ERR ota " + why); return false; }
+
+// apply=false: only report whether a newer version exists.
+bool otaRun(const String &path, bool apply) {
+  if (WiFi.status() != WL_CONNECTED) return otaFail("no Wi-Fi");
+  WiFiClientSecure client;
+  client.setInsecure();   // authenticity comes from the signature below, not from the TLS certificate
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(15000);
+  if (!http.begin(client, String(BASE_URL) + path)) return otaFail("manifest request failed");
+  int code = http.GET();
+  if (code != 200) { http.end(); return otaFail("manifest HTTP " + String(code)); }
+  String body = http.getString();
+  http.end();
+  JsonDocument m;
+  if (deserializeJson(m, body)) return otaFail("manifest is not valid JSON");
+  String ver = m["version"] | "", bin = m["bin"] | "", shaHex = m["sha256"] | "", sigHex = m["sig"] | "";
+  uint32_t size = m["size"] | 0;
+  if (!ver.length() || !bin.length() || shaHex.length() != 64 || !sigHex.length() || size < 100000) return otaFail("manifest incomplete");
+  bool newer = cmpVersion(ver, FW_VERSION) > 0;
+  say("UPDATE current=" FW_VERSION " available=" + ver + " newer=" + String(newer ? 1 : 0));
+  if (!apply) return true;
+  if (!newer) { say("OK up to date"); return true; }
+  const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
+  if (!next || size > next->size) return otaFail("firmware does not fit the update slot");
+  if (bin.indexOf("..") >= 0 || bin[0] == '/') return otaFail("bad firmware path");
+
+  say("EVT ota=start version=" + ver + " size=" + String(size));
+  otaScreen(("Updating to " + ver).c_str(), 0);
+  if (!http.begin(client, String(BASE_URL) + bin)) return otaFail("download request failed");
+  code = http.GET();
+  if (code != 200) { http.end(); return otaFail("download HTTP " + String(code)); }
+  if ((uint32_t)http.getSize() != size) { http.end(); return otaFail("size differs from manifest"); }
+  if (!Update.begin(size)) { http.end(); return otaFail(String("cannot start: ") + Update.errorString()); }
+
+  mbedtls_sha256_context sha;
+  mbedtls_sha256_init(&sha);
+  mbedtls_sha256_starts(&sha, 0);
+  WiFiClient *stream = http.getStreamPtr();
+  static uint8_t buf[1024];
+  uint32_t got = 0, lastData = millis();
+  int lastPct = -1;
+  while (got < size) {
+    size_t avail = stream->available();
+    if (!avail) {
+      if (!http.connected() || millis() - lastData > 20000) break;
+      delay(2);
+      continue;
+    }
+    size_t n = stream->readBytes(buf, min(avail, min((size_t)sizeof buf, (size_t)(size - got))));
+    if (!n) continue;
+    mbedtls_sha256_update(&sha, buf, n);
+    if (Update.write(buf, n) != n) { Update.abort(); mbedtls_sha256_free(&sha); http.end(); return otaFail("flash write failed"); }
+    got += n;
+    lastData = millis();
+    int pct = (int)((uint64_t)got * 100 / size);
+    if (pct != lastPct && pct % 5 == 0) { lastPct = pct; otaScreen(("Updating to " + ver).c_str(), pct); say("EVT ota=progress pct=" + String(pct)); }
+  }
+  http.end();
+  uint8_t digest[32];
+  mbedtls_sha256_finish(&sha, digest);
+  mbedtls_sha256_free(&sha);
+  if (got != size) { Update.abort(); return otaFail("download incomplete"); }
+
+  uint8_t want[32];
+  if (fromHex(shaHex, want, 32) != 32 || memcmp(want, digest, 32) != 0) { Update.abort(); return otaFail("hash mismatch"); }
+  uint8_t sig[80];
+  size_t sigLen = fromHex(sigHex, sig, sizeof sig);
+  mbedtls_pk_context pk;
+  mbedtls_pk_init(&pk);
+  int rc = mbedtls_pk_parse_public_key(&pk, (const unsigned char *)OTA_PUBKEY_PEM, strlen(OTA_PUBKEY_PEM) + 1);
+  if (rc == 0 && sigLen) rc = mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, digest, 32, sig, sigLen);
+  else rc = -1;
+  mbedtls_pk_free(&pk);
+  if (rc != 0) { Update.abort(); return otaFail("signature invalid"); }
+
+  if (!Update.end(true)) return otaFail(String("finish failed: ") + Update.errorString());
+  say("EVT ota=done version=" + ver);
+  otaScreen("Update installed", 100);
+  delay(1500);
+  ESP.restart();
+  return true;
+}
+
+// Called every loop: confirms a freshly installed firmware once it has run fine for 20 s, and runs the auto-updater.
+void otaTick() {
+#ifdef OTA_TEST_CRASH
+  if (!otaValidated && millis() > 6000) abort();   // test build: simulates a firmware that crashes after an update
+#endif
+  if (!otaValidated && millis() > 20000) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    otaValidated = true;
+    say("EVT ota=validated");
+  }
+  if (autoUpdate && !reqOta.length() && !upActive && WiFi.status() == WL_CONNECTED && modeStr.startsWith("anim")) {
+    uint32_t now = millis();
+    if ((lastOtaCheck == 0 && now > 90000) || (lastOtaCheck != 0 && now - lastOtaCheck > 6UL * 3600UL * 1000UL)) {
+      lastOtaCheck = now ? now : 1;
+      reqOta = "firmware/manifest.json";
+      reqOtaApply = true;
+    }
+  }
+}
+
 // ---------- animation playback ----------
 bool decodeFrame(ByteSrc &s) {
   int n = 0;
@@ -1244,6 +1430,7 @@ bool setupDrawn = false;
 // returns true if a request was handled (loop should restart)
 bool handleRequests() {
   if (reqExit) reqExit = false;
+  if (reqOta.length()) { String p = reqOta; reqOta = ""; otaRun(p, reqOtaApply); return true; }
   if (upDeferred) { upDeferred = false; finalizeUpload(); }
   if (delPending.length()) { LittleFS.remove("/" + delPending + ".anim"); delPending = ""; }
   if (reqMenu) {
@@ -1315,6 +1502,7 @@ void setup() {
 
 void loop() {
   interrupted();
+  otaTick();
   if (handleRequests()) return;
 
   if (!haveCreds()) {
