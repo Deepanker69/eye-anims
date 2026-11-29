@@ -1,7 +1,0 @@
-{
-  "version": "0.4.2",
-  "bin": "firmware/eye_hub-0.4.2.bin",
-  "size": 1462000,
-  "sha256": "9d9d24ea1c14f739efee15b51b3e45bacc8b32d35fd2d17915d93dc5ae5c1fba",
-  "sig": "304402203db7cbf8a173a78037d097e88150aff121db57822a342a1d87ce27e6801701b302207a76eb9b74221428c83f90e33e4853cafde58a6ebf11c9a003ca31fb00b9b871"
-}
