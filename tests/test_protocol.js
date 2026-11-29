@@ -23,6 +23,8 @@ t('parseLine LIST', () => {
 t('parseLine EVT/OK/ERR/PONG/other', () => {
   assert.strictEqual(P.parseLine('EVT game_over score=3 best=9').data.best, '9');
   assert.strictEqual(P.parseLine('OK next').type, 'ok');
+  assert.strictEqual(P.parseLine('OK auth').text, 'auth');
+  assert.ok(/pin|locked/.test(P.parseLine('ERR locked: send AUTH <pin>').text));
   assert.strictEqual(P.parseLine('ERR nope').text, 'nope');
   assert.strictEqual(P.parseLine('PONG').type, 'pong');
   assert.strictEqual(P.parseLine('hello').type, 'info');

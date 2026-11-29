@@ -57,6 +57,10 @@ uint32_t tDownAt = 0, tLastChange = 0;
 // BLE
 NimBLECharacteristic *pTx = nullptr;
 volatile bool bleConnected = false;
+volatile bool bleAuthed = false;   // phone must send AUTH <pin> after every connection
+String pinCode = "";
+int badTries = 0;
+uint32_t lockUntil = 0;
 QueueHandle_t cmdQueue;
 String bleName;
 
@@ -65,7 +69,8 @@ static bool take(bool &f) { bool r = f; f = false; return r; }
 // ---------- output helpers ----------
 void say(const String &s) {
   Serial.println(s);
-  if (bleConnected && pTx) {
+  bool allow = bleAuthed || s.startsWith("ERR") || s == "OK auth" || s == "PONG";
+  if (bleConnected && pTx && allow) {
     String m = s + "\n";
     for (size_t i = 0; i < m.length(); i += 20) {
       size_t n = min((size_t)20, m.length() - i);
@@ -94,9 +99,10 @@ void centerText(const char *t, int y, int size) {
 }
 
 // ---------- commands ----------
-void pushCmd(const String &s) {
+void pushCmd(const String &s, char src) {
   char b[CMD_LEN];
-  strncpy(b, s.c_str(), CMD_LEN - 1);
+  b[0] = src;
+  strncpy(b + 1, s.c_str(), CMD_LEN - 2);
   b[CMD_LEN - 1] = 0;
   xQueueSend(cmdQueue, b, 0);
 }
@@ -106,7 +112,7 @@ void pollSerial() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
-      if (serBuf.length()) { pushCmd(serBuf); serBuf = ""; }
+      if (serBuf.length()) { pushCmd(serBuf, 'S'); serBuf = ""; }
     } else if (serBuf.length() < CMD_LEN - 2) serBuf += c;
   }
 }
@@ -152,7 +158,7 @@ void sendStatus() {
   say(s);
 }
 
-void handleCommand(String line) {
+void handleCommand(String line, bool fromBle) {
   line.trim();
   if (!line.length()) return;
   int sp = line.indexOf(' ');
@@ -161,8 +167,28 @@ void handleCommand(String line) {
   cmd.toUpperCase();
   arg.trim();
 
+  // Bluetooth is locked until the phone proves it knows the PIN (the serial cable is trusted).
+  if (fromBle && !bleAuthed && cmd != "AUTH" && cmd != "PING") { say("ERR locked: send AUTH <pin>"); return; }
+
   if (cmd == "PING") say("PONG");
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST PLAY <name> EYES AUTO NEXT DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "AUTH") {
+    if (!fromBle) say("OK auth");
+    else if (millis() < lockUntil) say("ERR too many tries, wait 30s");
+    else if (arg == pinCode) { bleAuthed = true; badTries = 0; say("OK auth"); }
+    else {
+      if (++badTries >= 5) { badTries = 0; lockUntil = millis() + 30000; }
+      say("ERR bad pin");
+    }
+  } else if (cmd == "PIN") {
+    if (!fromBle && !arg.length()) say("PIN " + pinCode);   // read-out works over the cable only
+    else {
+      bool ok = arg.length() >= 4 && arg.length() <= 8;
+      for (size_t i = 0; i < arg.length(); i++) if (!isDigit(arg[i])) ok = false;
+      if (!ok) say("ERR pin must be 4-8 digits");
+      else { pinCode = arg; prefs.putString("pin", pinCode); say("OK pin changed"); }
+    }
+  }
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> PIN <new> PLAY <name> EYES AUTO NEXT DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST ";
@@ -229,7 +255,7 @@ void handleCommand(String line) {
 void service() {
   pollSerial();
   char b[CMD_LEN];
-  while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b));
+  while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
 }
 
 bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes; }
@@ -610,9 +636,8 @@ void drawMenu(int sel, const char *const *items, int n) {
 
 void showInfo() {
   String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("no WiFi");
-  String ssid = prefs.getString("ssid", "-");
-  showLines("EyeBot " FW_VERSION, bleName.c_str(), ssid.c_str(), ip.c_str());
-  waitService(4000);
+  showLines("EyeBot " FW_VERSION, bleName.c_str(), (String("PIN: ") + pinCode).c_str(), ip.c_str());
+  waitService(6000);
 }
 
 void runMenu() {
@@ -649,9 +674,10 @@ void runMenu() {
 
 // ---------- Bluetooth ----------
 class ServerCb : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer *s, NimBLEConnInfo &info) override { bleConnected = true; }
+  void onConnect(NimBLEServer *s, NimBLEConnInfo &info) override { bleConnected = true; bleAuthed = false; }
   void onDisconnect(NimBLEServer *s, NimBLEConnInfo &info, int reason) override {
     bleConnected = false;
+    bleAuthed = false;
     NimBLEDevice::startAdvertising();
   }
 };
@@ -663,7 +689,7 @@ class RxCb : public NimBLECharacteristicCallbacks {
     for (size_t i = 0; i < v.length(); i++) {
       char ch = (char)v.data()[i];
       if (ch == '\n' || ch == '\r') {
-        if (buf.length()) { pushCmd(buf); buf = ""; }
+        if (buf.length()) { pushCmd(buf, 'B'); buf = ""; }
       } else if (buf.length() < CMD_LEN - 2) buf += ch;
     }
   }
@@ -743,10 +769,12 @@ void setup() {
   }
   loadSettings();
   applySettings();
+  pinCode = prefs.getString("pin", "");
+  if (!pinCode.length()) { pinCode = String(random(100000, 1000000)); prefs.putString("pin", pinCode); }
   startBLE();
-  showLines("EyeBot " FW_VERSION, bleName.c_str(), "Starting...");
+  showLines("EyeBot " FW_VERSION, bleName.c_str(), (String("PIN: ") + pinCode).c_str());
   Serial.println("EyeBot " FW_VERSION " ready, BLE name " + bleName);
-  delay(1200);
+  delay(3000);
 }
 
 void loop() {
@@ -756,7 +784,7 @@ void loop() {
   if (!haveCreds()) {
     modeStr = "setup";
     if (!setupDrawn) {
-      showLines("WiFi not set up", "Open the EyeBot app", bleName.c_str(), "Hold touch = game");
+      showLines("WiFi not set up", "Open the EyeBot app", bleName.c_str(), (String("PIN ") + pinCode).c_str());
       setupDrawn = true;
     }
     waitService(100);

@@ -133,6 +133,11 @@
       <button class="primary" id="btnConnect">✨ Connect to EyeBot</button>
       <button id="btnDisconnect" disabled>Disconnect</button>
     </div>
+    <label for="pin">Device PIN <span class="sub">(on the device screen: hold sensor → Info)</span></label>
+    <div class="row">
+      <input id="pin" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="6-digit PIN">
+      <button id="btnUnlock" disabled style="flex:0 0 auto">🔓 Unlock</button>
+    </div>
     <div class="grid" id="statusGrid">
       <span>Wi-Fi</span><span id="sWifi">-</span>
       <span>Network</span><span id="sSsid">-</span>
@@ -255,12 +260,24 @@
     l.scrollTop = l.scrollHeight;
   }
 
+  function unlock() {
+    const pin = $('pin').value.trim();
+    if (!pin) { toast('Enter the device PIN first'); $('pin').focus(); return Promise.resolve(); }
+    return send('AUTH ' + pin, true);
+  }
+  function onAuthed() {
+    try { localStorage.setItem('eyebotPin', $('pin').value.trim()); } catch (e) {}
+    toast('Unlocked 🔓');
+    send('STATUS', true); send('LIST', true);
+    clearInterval(poll); poll = setInterval(() => send('STATUS', true), 4000);
+  }
+
   function setConnected(on, name) {
     $('chip').className = 'chip ' + (on ? 'on' : 'off');
     $('chipText').textContent = on ? 'Connected' + (name ? ' · ' + name : '') : 'Disconnected';
     $('btnConnect').disabled = on;
     $('btnDisconnect').disabled = !on;
-    for (const id of ['btnWifi','btnForget','btnEyes','btnDefault','bright','loops','flip','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnUnlock','btnEyes','btnDefault','bright','loops','flip','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     if (!on) {
       $('fwline').textContent = 'Not connected';
@@ -272,7 +289,7 @@
   // ---- sending ----
   function send(cmd, quiet) {
     if (!rx) return Promise.resolve();
-    if (!quiet) log('> ' + cmd.replace(/^(WIFI [^|]*\|).*/, '$1••••'), 'tx');
+    if (!quiet) log('> ' + cmd.replace(/^(WIFI [^|]*\|).*/, '$1••••').replace(/^(PIN ).*/, '$1••••'), 'tx');
     chain = chain.then(async () => {
       for (const part of P.chunk(cmd + '\n', 20)) {
         if (rx.writeValueWithResponse) await rx.writeValueWithResponse(part); else await rx.writeValue(part);
@@ -295,7 +312,8 @@
     if (m.type !== 'status') log(line, m.type === 'err' ? 'err' : '');
     if (m.type === 'status') showStatus(m.data);
     else if (m.type === 'list') showList(m.names);
-    else if (m.type === 'err') toast(m.text);
+    else if (m.type === 'ok' && m.text === 'auth') onAuthed();
+    else if (m.type === 'err') { toast(m.text); if (/pin|locked/.test(m.text)) $('pin').focus(); }
     else if (m.type === 'event') {
       if (m.data.wifi === 'ok') { toast('Wi-Fi connected: ' + m.data.ip); confetti(120); }
       if (m.data.wifi === 'fail') toast('Wi-Fi failed. Check name and password.');
@@ -363,8 +381,7 @@
       setConnected(true, device.name);
       log('connected to ' + device.name);
       toast('Connected to ' + device.name + ' 🎉'); confetti(110);
-      await send('STATUS', true); await send('LIST', true);
-      poll = setInterval(() => send('STATUS', true), 4000);
+      await unlock();
     } catch (e) {
       log('connect failed: ' + e.message, 'err'); toast('Could not connect');
       setConnected(false);
@@ -374,6 +391,9 @@
   function wire() {
     if (!navigator.bluetooth) { $('banner').style.display = 'block'; $('btnConnect').disabled = true; }
     $('btnConnect').onclick = connect;
+    $('btnUnlock').onclick = unlock;
+    $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') unlock(); });
+    try { $('pin').value = localStorage.getItem('eyebotPin') || ''; } catch (e) {}
     $('btnDisconnect').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
     $('btnWifi').onclick = () => {
       try { send(P.wifiCommand($('ssid').value.trim(), $('pass').value)); $('pass').value = ''; }

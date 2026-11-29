@@ -73,6 +73,10 @@ def kv(line):
 
 async def main():
     no_wifi = "--no-wifi" in sys.argv
+    pin = sys.argv[sys.argv.index("--pin") + 1] if "--pin" in sys.argv else None
+    if not pin:
+        print("usage: --pin <device pin>  (read it with the serial command PIN)")
+        sys.exit(2)
     print("Scanning for EyeBot...")
     dev = await BleakScanner.find_device_by_filter(
         lambda d, ad: SVC in [u.lower() for u in (ad.service_uuids or [])], timeout=15)
@@ -87,7 +91,17 @@ async def main():
         await client.start_notify(TX, link.on_data)
         await asyncio.sleep(0.5)
 
-        check("PING -> PONG", await link.ask("PING", "PONG"))
+        check("PING -> PONG (allowed while locked)", await link.ask("PING", "PONG"))
+
+        # ---- PIN lock ----
+        check("locked: STATUS refused before AUTH", await link.ask("STATUS", "ERR locked"))
+        check("locked: WIFI refused before AUTH", await link.ask("WIFI x|y", "ERR locked"))
+        check("locked: GAME refused before AUTH", await link.ask("GAME flappy", "ERR locked"))
+        check("wrong PIN rejected", await link.ask("AUTH 000000" if pin != "000000" else "AUTH 111111", "ERR bad pin"))
+        check("correct PIN accepted", await link.ask("AUTH " + pin, "OK auth"))
+        check("PIN cannot be read over Bluetooth", await link.ask("PIN", "ERR"))
+        check("bad new PIN rejected", await link.ask("PIN abc", "ERR pin must"))
+
         st = await link.ask("STATUS", "STATUS")
         check("STATUS reply", st is not None)
         d = kv(st or "")
@@ -231,6 +245,21 @@ async def main():
 
         await client.stop_notify(TX)
 
+    # ---- brute-force lockout ----
+    await asyncio.sleep(1)
+    async with BleakClient(dev) as cb:
+        lb = Link(cb)
+        await cb.start_notify(TX, lb.on_data)
+        await asyncio.sleep(0.5)
+        bad = "00000" + ("1" if pin != "000001" else "2")
+        for _ in range(5):
+            await lb.ask("AUTH " + bad, "ERR bad pin")
+        check("5 wrong PINs trigger a lockout", bool(await lb.ask("AUTH " + pin, "ERR too many")))
+        print("   (waiting 31 s for the lockout to end)")
+        await asyncio.sleep(31)
+        check("lockout ends and the right PIN works again", bool(await lb.ask("AUTH " + pin, "OK auth")))
+        await cb.stop_notify(TX)
+
     # ---- reconnect ----
     await asyncio.sleep(2)
     async with BleakClient(dev) as client2:
@@ -238,6 +267,8 @@ async def main():
         await client2.start_notify(TX, link2.on_data)
         await asyncio.sleep(0.5)
         check("reconnect works (PING -> PONG)", await link2.ask("PING", "PONG"))
+        check("new connection starts locked again", await link2.ask("STATUS", "ERR locked"))
+        check("reconnect: AUTH works", await link2.ask("AUTH " + pin, "OK auth"))
         d = kv(await link2.ask("STATUS", "STATUS") or "")
         check("reconnect: still same uptime clock (no reboot)", int(d.get("up", 0)) > 20, d.get("up"))
 
