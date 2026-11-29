@@ -1,0 +1,657 @@
+// EyeBot hub - ESP32-C3 Super Mini + 128x64 SSD1306 OLED + TTP223 touch sensor.
+//
+//  * Bluetooth LE: the phone app sets up Wi-Fi and sends commands (see handleCommand).
+//  * Wi-Fi: downloads animations from GitHub Pages (BASE_URL) and plays them.
+//  * Touch (TTP223): tap = next animation, hold = start a game, in games tap = jump/flap,
+//    hold = exit.
+//  * Games run on the device (Flappy, Dino) and also work with no Wi-Fi at all.
+//
+// Wiring: OLED SDA->GPIO5 SCL->GPIO6 VCC->3V3 GND->GND ; TTP223 I/O->GPIO4 VCC->3V3 GND->GND
+// Serial (115200) accepts the same text commands as Bluetooth. Type HELP.
+#include <Wire.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
+#include <NimBLEDevice.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include "config.h"
+
+#define SCREEN_W 128
+#define SCREEN_H 64
+#define OLED_ADDR 0x3C
+#define FRAME_BYTES 1024
+#define MAX_ANIMS 200
+#define MAX_FILE_BYTES (150 * 1024)
+#define LOOPS_PER_ANIM 2
+#define CMD_LEN 160
+
+Adafruit_SSD1306 display(SCREEN_W, SCREEN_H, &Wire, -1);
+Preferences prefs;
+
+// ---------- state ----------
+String names[MAX_ANIMS];
+int nameCount = 0;
+int currentIdx = -1;
+String holdName = "";          // non-empty: keep looping this animation
+String modeStr = "boot";       // shown in STATUS
+uint8_t prevFrame[FRAME_BYTES];
+uint8_t curFrame[FRAME_BYTES];
+
+// requests set by commands / touch, consumed by the main loop
+int reqGame = 0;               // 1 flappy, 2 dino
+String reqAnim = "";
+bool reqNext = false, reqAuto = false, reqWifi = false, reqReload = false, reqExit = false;
+int lastGame = 2;
+
+// touch events (all used from the main task only)
+bool tDown = false, holdFired = false, evPress = false, evTap = false, evHold = false;
+uint32_t tDownAt = 0, tLastChange = 0;
+
+// BLE
+NimBLECharacteristic *pTx = nullptr;
+volatile bool bleConnected = false;
+QueueHandle_t cmdQueue;
+String bleName;
+
+static bool take(bool &f) { bool r = f; f = false; return r; }
+
+// ---------- output helpers ----------
+void say(const String &s) {
+  Serial.println(s);
+  if (bleConnected && pTx) {
+    String m = s + "\n";
+    for (size_t i = 0; i < m.length(); i += 20) {
+      size_t n = min((size_t)20, m.length() - i);
+      pTx->setValue((const uint8_t *)m.c_str() + i, n);
+      pTx->notify();
+      delay(6);
+    }
+  }
+}
+
+void showLines(const char *a, const char *b = "", const char *c = "", const char *d = "") {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  const char *l[4] = {a, b, c, d};
+  for (int i = 0; i < 4; i++) { display.setCursor(0, i * 14 + 2); display.print(l[i]); }
+  display.display();
+}
+
+void centerText(const char *t, int y, int size) {
+  int16_t x1, y1; uint16_t w, h;
+  display.setTextSize(size);
+  display.getTextBounds(t, 0, 0, &x1, &y1, &w, &h);
+  display.setCursor((SCREEN_W - w) / 2, y);
+  display.print(t);
+}
+
+// ---------- commands ----------
+void pushCmd(const String &s) {
+  char b[CMD_LEN];
+  strncpy(b, s.c_str(), CMD_LEN - 1);
+  b[CMD_LEN - 1] = 0;
+  xQueueSend(cmdQueue, b, 0);
+}
+
+String serBuf = "";
+void pollSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (serBuf.length()) { pushCmd(serBuf); serBuf = ""; }
+    } else if (serBuf.length() < CMD_LEN - 2) serBuf += c;
+  }
+}
+
+bool haveCreds() { return prefs.getString("ssid", "").length() > 0; }
+
+void sendStatus() {
+  String s = "STATUS v=" FW_VERSION;
+  s += " wifi=" + String(WiFi.status() == WL_CONNECTED ? 1 : 0);
+  s += " ssid=" + prefs.getString("ssid", "-");
+  s += " ip=" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("-"));
+  s += " rssi=" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0);
+  s += " mode=" + modeStr;
+  s += " anims=" + String(nameCount);
+  s += " touch=" + String(digitalRead(PIN_TOUCH) == HIGH ? 1 : 0);
+  s += " best_flappy=" + String(prefs.getUInt("bestF", 0));
+  s += " best_dino=" + String(prefs.getUInt("bestD", 0));
+  s += " heap=" + String(ESP.getFreeHeap());
+  s += " up=" + String(millis() / 1000);
+  say(s);
+}
+
+void handleCommand(String line) {
+  line.trim();
+  if (!line.length()) return;
+  int sp = line.indexOf(' ');
+  String cmd = (sp < 0) ? line : line.substring(0, sp);
+  String arg = (sp < 0) ? "" : line.substring(sp + 1);
+  cmd.toUpperCase();
+  arg.trim();
+
+  if (cmd == "PING") say("PONG");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST PLAY <name> AUTO NEXT GAME <flappy|dino> TAP EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "STATUS") sendStatus();
+  else if (cmd == "LIST") {
+    String s = "LIST ";
+    for (int i = 0; i < nameCount; i++) { if (i) s += ","; s += names[i]; }
+    say(s);
+  } else if (cmd == "PLAY") {
+    bool found = false;
+    for (int i = 0; i < nameCount; i++)
+      if (names[i].equalsIgnoreCase(arg)) { reqAnim = names[i]; found = true; break; }
+    say(found ? "OK play " + reqAnim : "ERR no such animation (is Wi-Fi up?)");
+  } else if (cmd == "AUTO") { reqAuto = true; say("OK auto"); }
+  else if (cmd == "NEXT") { reqNext = true; say("OK next"); }
+  else if (cmd == "GAME") {
+    arg.toLowerCase();
+    if (arg == "flappy") { reqGame = 1; say("OK game flappy"); }
+    else if (arg == "dino") { reqGame = 2; say("OK game dino"); }
+    else say("ERR unknown game");
+  } else if (cmd == "TAP") { evPress = true; evTap = true; say("OK tap"); }
+  else if (cmd == "EXIT") { reqExit = true; reqAuto = true; say("OK exit"); }
+  else if (cmd == "WIFI") {
+    int bar = arg.indexOf('|');
+    if (bar < 1) { say("ERR use: WIFI <ssid>|<password>"); return; }
+    prefs.putString("ssid", arg.substring(0, bar));
+    prefs.putString("pass", arg.substring(bar + 1));
+    reqWifi = true;
+    say("OK wifi saved, connecting");
+  } else if (cmd == "FORGET") {
+    prefs.remove("ssid"); prefs.remove("pass");
+    reqWifi = true;
+    say("OK wifi forgotten");
+  } else if (cmd == "RELOAD") { reqReload = true; say("OK reload"); }
+  else say("ERR unknown command (HELP)");
+}
+
+void service() {
+  pollSerial();
+  char b[CMD_LEN];
+  while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b));
+}
+
+bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload; }
+
+// ---------- touch ----------
+void touchUpdate() {
+  bool now = digitalRead(PIN_TOUCH) == HIGH;
+  uint32_t t = millis();
+  if (now != tDown && t - tLastChange > 30) {
+    tLastChange = t;
+    tDown = now;
+    if (now) { tDownAt = t; holdFired = false; evPress = true; }
+    else if (!holdFired && t - tDownAt < HOLD_MS) evTap = true;
+  }
+  if (tDown && !holdFired && t - tDownAt >= HOLD_MS) { holdFired = true; evHold = true; }
+}
+
+// tap = next animation, hold = start the other game
+void navTouch() {
+  evPress = false;
+  if (take(evTap)) { reqNext = true; say("EVT touch=tap"); }
+  if (take(evHold)) { lastGame = (lastGame == 1) ? 2 : 1; reqGame = lastGame; say("EVT touch=hold"); }
+}
+
+// service commands and touch; true if the current activity should stop
+bool interrupted() {
+  service();
+  touchUpdate();
+  navTouch();
+  return pendingRequest();
+}
+
+void waitService(uint32_t ms) {
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms && !pendingRequest()) { interrupted(); delay(20); }
+}
+
+// ---------- Wi-Fi / network ----------
+bool connectWiFi() {
+  String ssid = prefs.getString("ssid", ""), pass = prefs.getString("pass", "");
+  modeStr = "wifi";
+  showLines("Connecting WiFi...", ssid.c_str());
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);  // many C3 Super Minis fail to join at full power
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    if (interrupted()) return false;
+    if (millis() - t0 > 20000) {
+      showLines("WiFi failed", "Check name/password", "Hold touch = game");
+      say("EVT wifi=fail");
+      WiFi.disconnect();
+      waitService(6000);
+      return false;
+    }
+    delay(100);
+  }
+  say("EVT wifi=ok ip=" + WiFi.localIP().toString());
+  return true;
+}
+
+uint8_t *download(const String &url, size_t &len) {
+  len = 0;
+  WiFiClientSecure client;
+  client.setInsecure();  // public data only; certificate pinning comes with the backend
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(15000);
+  if (!http.begin(client, url)) return nullptr;
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("GET %s -> %d\n", url.c_str(), code);
+    http.end();
+    return nullptr;
+  }
+  int total = http.getSize();
+  size_t cap = (total > 0) ? (size_t)total : 32 * 1024;
+  if (cap > MAX_FILE_BYTES) { http.end(); return nullptr; }
+  uint8_t *buf = (uint8_t *)malloc(cap + 1);
+  if (!buf) { http.end(); return nullptr; }
+  WiFiClient *stream = http.getStreamPtr();
+  uint32_t lastData = millis();
+  while (http.connected() && (total < 0 || len < (size_t)total)) {
+    size_t avail = stream->available();
+    if (avail) {
+      if (len + avail > cap) {
+        if (total > 0 || cap * 2 > MAX_FILE_BYTES) { free(buf); http.end(); return nullptr; }
+        cap *= 2;
+        uint8_t *nb = (uint8_t *)realloc(buf, cap + 1);
+        if (!nb) { free(buf); http.end(); return nullptr; }
+        buf = nb;
+      }
+      len += stream->readBytes(buf + len, avail);
+      lastData = millis();
+    } else {
+      if (millis() - lastData > 10000) break;
+      delay(2);
+    }
+  }
+  http.end();
+  buf[len] = 0;
+  return buf;
+}
+
+bool loadIndex() {
+  size_t len;
+  uint8_t *buf = download(String(BASE_URL) + "index.txt", len);
+  if (!buf) return false;
+  int count = 0;
+  String text((char *)buf);
+  free(buf);
+  int start = 0;
+  while (start < (int)text.length() && count < MAX_ANIMS) {
+    int end = text.indexOf('\n', start);
+    if (end < 0) end = text.length();
+    String line = text.substring(start, end);
+    line.trim();
+    if (line.length()) names[count++] = line;
+    start = end + 1;
+  }
+  nameCount = count;
+  say("EVT anims=" + String(nameCount));
+  return nameCount > 0;
+}
+
+// ---------- animation playback ----------
+bool decodeFrame(const uint8_t *data, size_t len, size_t &pos) {
+  int n = 0;
+  while (n < FRAME_BYTES) {
+    if (pos >= len) return false;
+    uint8_t b = data[pos++];
+    if (b == 0) {
+      if (pos >= len) return false;
+      uint8_t run = data[pos++];
+      while (run-- && n < FRAME_BYTES) curFrame[n++] = 0;
+    } else curFrame[n++] = b;
+  }
+  for (int i = 0; i < FRAME_BYTES; i++) prevFrame[i] ^= curFrame[i];
+  return true;
+}
+
+// loops<=0: loop until interrupted
+void playAnim(const String &name, int loops) {
+  modeStr = "anim:" + name;
+  showLines("Loading...", name.c_str());
+  size_t len;
+  uint8_t *data = download(String(BASE_URL) + "anims/" + name + ".anim", len);
+  if (!data) { showLines("Download failed", name.c_str()); waitService(1500); return; }
+  if (len < 8 || memcmp(data, "ANIM", 4) != 0) { free(data); showLines("Bad file", name.c_str()); waitService(1500); return; }
+  uint16_t frames = data[4] | (data[5] << 8);
+  uint16_t delayMs = data[6] | (data[7] << 8);
+  say("EVT playing=" + name + " frames=" + String(frames));
+
+  int done = 0;
+  while (loops <= 0 || done < loops) {
+    memset(prevFrame, 0, FRAME_BYTES);
+    size_t pos = 8;
+    for (uint16_t f = 0; f < frames; f++) {
+      uint32_t t0 = millis();
+      if (!decodeFrame(data, len, pos)) break;
+      display.clearDisplay();
+      display.drawBitmap(0, 0, prevFrame, SCREEN_W, SCREEN_H, SSD1306_WHITE);
+      display.display();
+      if (interrupted()) { free(data); return; }
+      long wait = (long)delayMs - (long)(millis() - t0);
+      if (wait > 0) delay(wait);
+    }
+    done++;
+  }
+  free(data);
+}
+
+// ---------- games ----------
+bool gameQuit() {
+  service();
+  touchUpdate();
+  if (take(evHold)) return true;
+  return reqExit || pendingRequest();
+}
+
+// Game-over screen. Returns true to play again, false to leave the game.
+bool gameOver(const char *title, uint32_t score, uint32_t best, bool isNewBest) {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  centerText(title, 4, 1);
+  char b[32];
+  snprintf(b, sizeof b, "Score %lu", (unsigned long)score);
+  centerText(b, 20, 2);
+  snprintf(b, sizeof b, isNewBest ? "NEW BEST %lu!" : "Best %lu", (unsigned long)best);
+  centerText(b, 42, 1);
+  display.setTextSize(1);
+  centerText("tap=retry  hold=exit", 54, 1);
+  display.display();
+  say("EVT game_over score=" + String(score) + " best=" + String(best));
+  uint32_t t0 = millis();
+  evPress = evTap = evHold = false;
+  while (true) {
+    service(); touchUpdate();
+    if (reqExit || pendingRequest()) return false;
+    if (take(evHold)) return false;
+    if (millis() - t0 > 600 && take(evTap)) { evPress = false; return true; }
+    if (evPress && millis() - t0 > 600) { /* phone TAP sets press+tap together */ }
+    delay(20);
+  }
+}
+
+void gameFlappy() {
+  const int GAP = 26, PW = 12, SPACING = 54, BX = 24;
+  uint32_t best = prefs.getUInt("bestF", 0);
+  bool again = true;
+  while (again) {
+    float by = 28, vy = 0;
+    int px[3], gy[3];
+    bool passed[3];
+    for (int i = 0; i < 3; i++) { px[i] = 140 + i * SPACING; gy[i] = random(8, SCREEN_H - GAP - 8); passed[i] = false; }
+    uint32_t score = 0;
+    bool started = false;
+    // start screen
+    display.clearDisplay();
+    centerText("FLAPPY", 10, 2);
+    centerText("tap to flap", 36, 1);
+    centerText("hold to exit", 48, 1);
+    display.display();
+    evPress = evTap = evHold = false;
+    while (!started) {
+      if (gameQuit()) return;
+      if (take(evPress)) started = true;
+      delay(20);
+    }
+    evTap = false;
+    vy = -3.0;
+    bool dead = false;
+    while (!dead) {
+      uint32_t t0 = millis();
+      if (gameQuit()) return;
+      if (take(evPress)) vy = -3.0;
+      evTap = false;
+      vy += 0.30; by += vy;
+      if (by < 0 || by + 7 > SCREEN_H) dead = true;
+      for (int i = 0; i < 3; i++) {
+        px[i] -= 2;
+        if (px[i] < -PW) { px[i] += 3 * SPACING; gy[i] = random(8, SCREEN_H - GAP - 8); passed[i] = false; }
+        if (!passed[i] && px[i] + PW < BX) { passed[i] = true; score++; }
+        if (BX + 7 > px[i] && BX < px[i] + PW && (by < gy[i] || by + 7 > gy[i] + GAP)) dead = true;
+      }
+      display.clearDisplay();
+      for (int i = 0; i < 3; i++) {
+        display.fillRect(px[i], 0, PW, gy[i], SSD1306_WHITE);
+        display.fillRect(px[i] - 1, gy[i] - 3, PW + 2, 3, SSD1306_WHITE);
+        display.fillRect(px[i], gy[i] + GAP, PW, SCREEN_H, SSD1306_WHITE);
+        display.fillRect(px[i] - 1, gy[i] + GAP, PW + 2, 3, SSD1306_WHITE);
+      }
+      display.fillCircle(BX + 3, (int)by + 3, 4, SSD1306_WHITE);
+      display.fillCircle(BX + 5, (int)by + 2, 1, SSD1306_BLACK);
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE, SSD1306_BLACK);
+      display.setCursor(56, 0);
+      display.print(score);
+      display.display();
+      long wait = 33 - (long)(millis() - t0);
+      if (wait > 0) delay(wait);
+    }
+    bool nb = score > best;
+    if (nb) { best = score; prefs.putUInt("bestF", best); }
+    again = gameOver("FLAPPY - GAME OVER", score, best, nb);
+  }
+}
+
+void gameDino() {
+  const int GND = 58, DX = 10, DW = 10, DH = 12;
+  uint32_t best = prefs.getUInt("bestD", 0);
+  bool again = true;
+  while (again) {
+    float h = 0, v = 0;
+    struct Ob { float x; int w, hgt; } ob[2];
+    ob[0] = {140, 6, 12};
+    ob[1] = {140 + 80, 8, 10};
+    float speed = 3.0;
+    uint32_t frame = 0, score = 0;
+    bool started = false;
+    display.clearDisplay();
+    centerText("DINO RUN", 10, 2);
+    centerText("tap to jump", 36, 1);
+    centerText("hold to exit", 48, 1);
+    display.display();
+    evPress = evTap = evHold = false;
+    while (!started) {
+      if (gameQuit()) return;
+      if (take(evPress)) started = true;
+      delay(20);
+    }
+    evTap = false;
+    bool dead = false;
+    while (!dead) {
+      uint32_t t0 = millis();
+      if (gameQuit()) return;
+      if (take(evPress) && h <= 0.5) v = 7.8;
+      evTap = false;
+      if (h > 0 || v > 0) { h += v; v -= 0.8; if (h <= 0) { h = 0; v = 0; } }
+      frame++;
+      score = frame / 5;
+      speed = 3.0 + score / 120.0;
+      if (speed > 7) speed = 7;
+      for (int i = 0; i < 2; i++) {
+        ob[i].x -= speed;
+        if (ob[i].x < -ob[i].w) {
+          int other = 1 - i;
+          ob[i].x = max(140.0f, ob[other].x + 70 + random(0, 60) + speed * 8);
+          ob[i].w = random(4, 9);
+          ob[i].hgt = random(8, 15);
+        }
+        // collision (slightly forgiving)
+        if (DX + DW - 2 > ob[i].x + 1 && DX + 2 < ob[i].x + ob[i].w - 1 && h < ob[i].hgt - 2) dead = true;
+      }
+      display.clearDisplay();
+      display.drawLine(0, GND, SCREEN_W - 1, GND, SSD1306_WHITE);
+      for (int x = (frame * (int)speed) % 16; x < SCREEN_W; x += 16) display.drawPixel(SCREEN_W - 1 - x, GND + 3, SSD1306_WHITE);
+      int top = GND - DH - (int)h;
+      display.fillRect(DX, top + 3, DW, DH - 3, SSD1306_WHITE);          // body
+      display.fillRect(DX + 3, top, DW - 3, 6, SSD1306_WHITE);           // head
+      display.drawPixel(DX + 7, top + 1, SSD1306_BLACK);                 // eye
+      if (h == 0) {                                                      // legs animate
+        if ((frame / 3) % 2) display.fillRect(DX + 1, GND - 2, 2, 2, SSD1306_BLACK);
+        else display.fillRect(DX + 6, GND - 2, 2, 2, SSD1306_BLACK);
+      }
+      for (int i = 0; i < 2; i++) {
+        int ox = (int)ob[i].x;
+        display.fillRect(ox, GND - ob[i].hgt, ob[i].w, ob[i].hgt, SSD1306_WHITE);
+        display.fillRect(ox - 2, GND - ob[i].hgt + 3, 2, 3, SSD1306_WHITE);
+        display.fillRect(ox + ob[i].w, GND - ob[i].hgt + 5, 2, 3, SSD1306_WHITE);
+      }
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE, SSD1306_BLACK);
+      display.setCursor(95, 0);
+      display.print(score);
+      display.display();
+      long wait = 33 - (long)(millis() - t0);
+      if (wait > 0) delay(wait);
+    }
+    bool nb = score > best;
+    if (nb) { best = score; prefs.putUInt("bestD", best); }
+    again = gameOver("DINO - GAME OVER", score, best, nb);
+  }
+}
+
+void runGame(int g) {
+  modeStr = (g == 1) ? "game:flappy" : "game:dino";
+  lastGame = g;
+  say("EVT mode=" + modeStr);
+  if (g == 1) gameFlappy(); else gameDino();
+  evPress = evTap = evHold = false;
+  reqExit = false;
+  modeStr = "anim";
+}
+
+// ---------- Bluetooth ----------
+class ServerCb : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *s, NimBLEConnInfo &info) override { bleConnected = true; }
+  void onDisconnect(NimBLEServer *s, NimBLEConnInfo &info, int reason) override {
+    bleConnected = false;
+    NimBLEDevice::startAdvertising();
+  }
+};
+
+class RxCb : public NimBLECharacteristicCallbacks {
+  String buf;
+  void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &info) override {
+    NimBLEAttValue v = c->getValue();
+    for (size_t i = 0; i < v.length(); i++) {
+      char ch = (char)v.data()[i];
+      if (ch == '\n' || ch == '\r') {
+        if (buf.length()) { pushCmd(buf); buf = ""; }
+      } else if (buf.length() < CMD_LEN - 2) buf += ch;
+    }
+  }
+};
+
+void startBLE() {
+  char n[24];
+  snprintf(n, sizeof n, "EyeBot-%04X", (uint16_t)(ESP.getEfuseMac() >> 32));
+  bleName = n;
+  NimBLEDevice::init(bleName.c_str());
+  NimBLEServer *srv = NimBLEDevice::createServer();
+  srv->setCallbacks(new ServerCb());
+  NimBLEService *svc = srv->createService(BLE_SVC_UUID);
+  NimBLECharacteristic *rx = svc->createCharacteristic(BLE_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  rx->setCallbacks(new RxCb());
+  pTx = svc->createCharacteristic(BLE_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
+  svc->start();
+
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  NimBLEAdvertisementData advData, scanData;
+  advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  advData.addServiceUUID(BLE_SVC_UUID);
+  scanData.setName(bleName.c_str());
+  adv->setAdvertisementData(advData);
+  adv->setScanResponseData(scanData);
+  adv->start();
+}
+
+// ---------- main ----------
+bool setupDrawn = false;
+
+// returns true if a request was handled (loop should restart)
+bool handleRequests() {
+  if (reqExit) reqExit = false;
+  if (reqGame) {
+    int g = reqGame; reqGame = 0;
+    runGame(g);
+    setupDrawn = false;
+    return true;
+  }
+  if (reqWifi) {
+    reqWifi = false;
+    WiFi.disconnect();
+    nameCount = 0; currentIdx = -1; holdName = "";
+    setupDrawn = false;
+    return true;
+  }
+  if (reqReload) {
+    reqReload = false;
+    if (WiFi.status() == WL_CONNECTED) loadIndex();
+    return true;
+  }
+  if (reqAnim.length()) { holdName = reqAnim; reqAnim = ""; reqNext = reqAuto = false; return true; }
+  if (reqAuto) { holdName = ""; reqAuto = false; }
+  if (reqNext) { holdName = ""; reqNext = false; }
+  return false;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_TOUCH, INPUT_PULLDOWN);
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(400000);
+  cmdQueue = xQueueCreate(8, CMD_LEN);
+  prefs.begin("eyebot", false);
+  randomSeed(esp_random());
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    Serial.println("SSD1306 not found");
+    for (;;) delay(1000);
+  }
+  startBLE();
+  showLines("EyeBot " FW_VERSION, bleName.c_str(), "Starting...");
+  Serial.println("EyeBot " FW_VERSION " ready, BLE name " + bleName);
+  delay(1200);
+}
+
+void loop() {
+  interrupted();
+  if (handleRequests()) return;
+
+  if (!haveCreds()) {
+    modeStr = "setup";
+    if (!setupDrawn) {
+      showLines("WiFi not set up", "Open the EyeBot app", bleName.c_str(), "Hold touch = game");
+      setupDrawn = true;
+    }
+    waitService(100);
+    return;
+  }
+  setupDrawn = false;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    connectWiFi();
+    return;
+  }
+  if (nameCount == 0) {
+    showLines("Loading list...");
+    if (!loadIndex()) {
+      showLines("No index found", "check BASE_URL");
+      waitService(4000);
+    }
+    return;
+  }
+  if (holdName.length()) {
+    playAnim(holdName, 0);
+  } else {
+    currentIdx = (currentIdx + 1) % nameCount;
+    playAnim(names[currentIdx], LOOPS_PER_ANIM);
+  }
+}

@@ -42,12 +42,13 @@ void showText(const char *l1, const char *l2 = "") {
 void connectWiFi() {
   showText("Connecting WiFi...", WIFI_SSID);
   WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);  // many C3 Super Minis fail to join at full power
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   unsigned long t0 = millis();
   while (WiFi.status() != WL_CONNECTED) {
     if (millis() - t0 > 20000) {
       showText("WiFi failed", "check secrets.h");
-      Serial.println("WiFi failed");
+      Serial.printf("WiFi failed, status=%d\n", (int)WiFi.status());
       delay(3000);
       t0 = millis();
       WiFi.disconnect();

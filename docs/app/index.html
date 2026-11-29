@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<title>EyeBot</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  :root {
+    --bg:#0f1115; --card:#181b22; --line:#272b35; --text:#e8eaf0; --muted:#8b92a3;
+    --accent:#5b8cff; --accent-ink:#fff; --ok:#3ddc97; --bad:#ff6b6b; --warn:#ffc857;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg:#f4f5f8; --card:#ffffff; --line:#e1e4ec; --text:#171a21; --muted:#5f6778;
+      --accent:#2f5fe3; --ok:#14935f; --bad:#d63b3b; --warn:#b07900;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin:0; background:var(--bg); color:var(--text);
+    font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  main { max-width:560px; margin:0 auto; padding:16px 16px calc(32px + env(safe-area-inset-bottom)); }
+  header { display:flex; align-items:center; gap:12px; margin:8px 0 16px; }
+  header img { width:40px; height:40px; border-radius:10px; }
+  h1 { font-size:1.35rem; margin:0; }
+  h2 { font-size:.8rem; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin:0 0 12px; }
+  .sub { color:var(--muted); font-size:.85rem; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+  button { font:inherit; border:1px solid var(--line); background:transparent; color:var(--text);
+    padding:11px 16px; border-radius:10px; cursor:pointer; min-height:44px; }
+  button:hover:not(:disabled) { border-color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:var(--accent-ink); font-weight:600; }
+  button.danger:hover:not(:disabled) { border-color:var(--bad); color:var(--bad); }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  button:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  input { font:inherit; width:100%; padding:11px 12px; border-radius:10px; border:1px solid var(--line);
+    background:var(--bg); color:var(--text); min-height:44px; }
+  label { display:block; font-size:.85rem; color:var(--muted); margin:10px 0 4px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .row > * { flex:1 1 auto; }
+  .chip { display:inline-flex; align-items:center; gap:8px; padding:4px 12px; border-radius:99px;
+    border:1px solid var(--line); font-size:.85rem; flex:0 0 auto; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); }
+  .on .dot { background:var(--ok); } .off .dot { background:var(--bad); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:8px 16px; margin-top:12px; font-size:.92rem; }
+  .grid span:nth-child(odd) { color:var(--muted); }
+  .grid span:nth-child(even) { text-align:right; word-break:break-all; }
+  .anims { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  .anims button.playing { border-color:var(--ok); color:var(--ok); }
+  .pad { width:100%; height:120px; font-size:1.2rem; font-weight:600; margin-top:10px;
+    background:var(--bg); border:2px dashed var(--line); touch-action:manipulation; user-select:none; }
+  .pad:active:not(:disabled) { background:var(--accent); color:var(--accent-ink); border-color:var(--accent); }
+  #log { height:150px; overflow:auto; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; color:var(--muted);
+    background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:8px; white-space:pre-wrap; }
+  #log .tx { color:var(--accent); } #log .err { color:var(--bad); }
+  #banner { display:none; border-color:var(--warn); color:var(--warn); }
+  #toast { position:fixed; left:50%; bottom:calc(20px + env(safe-area-inset-bottom)); transform:translateX(-50%);
+    background:var(--card); border:1px solid var(--line); padding:10px 16px; border-radius:10px; opacity:0;
+    transition:opacity .2s; pointer-events:none; max-width:90vw; }
+  #toast.show { opacity:1; }
+  @media (prefers-reduced-motion: reduce) { #toast { transition:none; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="icon.svg" alt="">
+    <div><h1>EyeBot</h1><div class="sub" id="fwline">Not connected</div></div>
+  </header>
+
+  <div class="card" id="banner" role="alert">
+    This browser can't use Bluetooth. Open this page in <b>Chrome</b> on Android or desktop (or Edge). iPhone Safari doesn't support Web Bluetooth.
+  </div>
+
+  <section class="card">
+    <h2>Connection</h2>
+    <div class="row">
+      <span class="chip off" id="chip"><span class="dot"></span><span id="chipText">Disconnected</span></span>
+      <button class="primary" id="btnConnect">Connect to EyeBot</button>
+      <button id="btnDisconnect" disabled>Disconnect</button>
+    </div>
+    <div class="grid" id="statusGrid">
+      <span>Wi-Fi</span><span id="sWifi">-</span>
+      <span>Network</span><span id="sSsid">-</span>
+      <span>IP address</span><span id="sIp">-</span>
+      <span>Signal</span><span id="sRssi">-</span>
+      <span>Now</span><span id="sMode">-</span>
+      <span>Touch sensor</span><span id="sTouch">-</span>
+      <span>Uptime</span><span id="sUp">-</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Wi-Fi setup</h2>
+    <label for="ssid">Network name (2.4 GHz only)</label>
+    <input id="ssid" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <label for="pass">Password</label>
+    <input id="pass" type="password" autocomplete="off">
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="btnWifi" disabled>Save &amp; connect</button>
+      <button class="danger" id="btnForget" disabled>Forget Wi-Fi</button>
+    </div>
+    <div class="sub" style="margin-top:8px">Sent to the device over Bluetooth and stored on the device only.</div>
+  </section>
+
+  <section class="card">
+    <h2>Animations</h2>
+    <div class="row">
+      <button id="btnAuto" disabled>Auto-play all</button>
+      <button id="btnNext" disabled>Next</button>
+      <button id="btnReload" disabled>Refresh list</button>
+    </div>
+    <div class="anims" id="anims"><span class="sub">Connect to see the animations on your device.</span></div>
+  </section>
+
+  <section class="card">
+    <h2>Games</h2>
+    <div class="row">
+      <button id="btnFlappy" disabled>Flappy</button>
+      <button id="btnDino" disabled>Dino run</button>
+      <button id="btnExit" class="danger" disabled>Exit game</button>
+    </div>
+    <button class="pad" id="pad" disabled>TAP</button>
+    <div class="sub" style="margin-top:8px">Tap here or touch the sensor on the device. Hold the sensor to start/quit a game.</div>
+    <div class="grid"><span>Best Flappy</span><span id="sBestF">-</span><span>Best Dino</span><span id="sBestD">-</span></div>
+  </section>
+
+  <section class="card">
+    <h2>Log</h2>
+    <div id="log" aria-live="off"></div>
+    <div class="row" style="margin-top:10px">
+      <input id="raw" placeholder="Type a command, e.g. STATUS" autocomplete="off" autocapitalize="off" disabled>
+      <button id="btnRaw" style="flex:0 0 auto" disabled>Send</button>
+    </div>
+  </section>
+</main>
+<div id="toast" role="status"></div>
+
+<script src="protocol.js"></script>
+<script>
+(() => {
+  const SVC = '7e5a0001-eb0b-4a6e-9c1e-3d1f5c0e1a01';
+  const RXU = '7e5a0002-eb0b-4a6e-9c1e-3d1f5c0e1a01';
+  const TXU = '7e5a0003-eb0b-4a6e-9c1e-3d1f5c0e1a01';
+  const $ = id => document.getElementById(id);
+  const P = window.EyeProto;
+
+  let device = null, rx = null, tx = null, buf = '', chain = Promise.resolve(), poll = null, current = '';
+  const dec = new TextDecoder();
+
+  function toast(msg) {
+    const t = $('toast'); t.textContent = msg; t.classList.add('show');
+    clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2600);
+  }
+  function log(msg, cls) {
+    const l = $('log'), d = document.createElement('div');
+    if (cls) d.className = cls; d.textContent = msg; l.appendChild(d);
+    while (l.childNodes.length > 200) l.removeChild(l.firstChild);
+    l.scrollTop = l.scrollHeight;
+  }
+
+  function setConnected(on, name) {
+    $('chip').className = 'chip ' + (on ? 'on' : 'off');
+    $('chipText').textContent = on ? 'Connected' + (name ? ' · ' + name : '') : 'Disconnected';
+    $('btnConnect').disabled = on;
+    $('btnDisconnect').disabled = !on;
+    for (const id of ['btnWifi','btnForget','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+      $(id).disabled = !on;
+    if (!on) {
+      $('fwline').textContent = 'Not connected';
+      for (const id of ['sWifi','sSsid','sIp','sRssi','sMode','sTouch','sUp','sBestF','sBestD']) $(id).textContent = '-';
+      clearInterval(poll); poll = null;
+    }
+  }
+
+  // ---- sending ----
+  function send(cmd, quiet) {
+    if (!rx) return Promise.resolve();
+    if (!quiet) log('> ' + cmd.replace(/^(WIFI [^|]*\|).*/, '$1••••'), 'tx');
+    chain = chain.then(async () => {
+      for (const part of P.chunk(cmd + '\n', 20)) {
+        if (rx.writeValueWithResponse) await rx.writeValueWithResponse(part); else await rx.writeValue(part);
+      }
+    }).catch(e => { log('send failed: ' + e.message, 'err'); toast('Send failed'); });
+    return chain;
+  }
+
+  // ---- receiving ----
+  function onData(ev) {
+    buf += dec.decode(ev.target.value);
+    const { lines, rest } = P.splitLines(buf);
+    buf = rest;
+    lines.forEach(handleLine);
+  }
+
+  function handleLine(line) {
+    const m = P.parseLine(line);
+    if (!m) return;
+    if (m.type !== 'status') log(line, m.type === 'err' ? 'err' : '');
+    if (m.type === 'status') showStatus(m.data);
+    else if (m.type === 'list') showList(m.names);
+    else if (m.type === 'err') toast(m.text);
+    else if (m.type === 'event') {
+      if (m.data.wifi === 'ok') toast('Wi-Fi connected: ' + m.data.ip);
+      if (m.data.wifi === 'fail') toast('Wi-Fi failed. Check name and password.');
+      if (m.data.anims) send('LIST', true);
+      if (m.data.score !== undefined) toast('Game over: score ' + m.data.score + ' (best ' + m.data.best + ')');
+      if (m.data.mode || m.data.playing || m.data.wifi) send('STATUS', true);
+    }
+  }
+
+  function fmtUp(s) { s = +s; const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? h + 'h ' + m + 'm' : m ? m + 'm ' + (s % 60) + 's' : s + 's'; }
+
+  function showStatus(d) {
+    $('fwline').textContent = 'Firmware ' + (d.v || '?');
+    $('sWifi').textContent = d.wifi === '1' ? 'Connected' : 'Not connected';
+    $('sSsid').textContent = d.ssid && d.ssid !== '-' ? d.ssid : 'not set';
+    $('sIp').textContent = d.ip || '-';
+    $('sRssi').textContent = d.wifi === '1' ? d.rssi + ' dBm' : '-';
+    current = d.mode || '';
+    $('sMode').textContent = current.replace(':', ' · ') || '-';
+    $('sTouch').textContent = d.touch === '1' ? 'touched' : 'idle';
+    $('sUp').textContent = fmtUp(d.up || 0);
+    $('sBestF').textContent = d.best_flappy || '0';
+    $('sBestD').textContent = d.best_dino || '0';
+    document.querySelectorAll('#anims button').forEach(b =>
+      b.classList.toggle('playing', current === 'anim:' + b.dataset.name));
+  }
+
+  function showList(names) {
+    const box = $('anims'); box.textContent = '';
+    if (!names.length) { box.innerHTML = '<span class="sub">No animations yet. Set up Wi-Fi first.</span>'; return; }
+    for (const n of names) {
+      const b = document.createElement('button');
+      b.textContent = n; b.dataset.name = n;
+      b.classList.toggle('playing', current === 'anim:' + n);
+      b.onclick = () => send('PLAY ' + n);
+      box.appendChild(b);
+    }
+  }
+
+  // ---- connect / disconnect ----
+  async function connect() {
+    try {
+      device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
+    } catch (e) { if (e.name !== 'NotFoundError') log('connect: ' + e.message, 'err'); return; }
+    $('btnConnect').disabled = true; $('chipText').textContent = 'Connecting...';
+    try {
+      device.addEventListener('gattserverdisconnected', () => { rx = tx = null; setConnected(false); log('disconnected', 'err'); toast('Disconnected'); });
+      const server = await device.gatt.connect();
+      const svc = await server.getPrimaryService(SVC);
+      rx = await svc.getCharacteristic(RXU);
+      tx = await svc.getCharacteristic(TXU);
+      await tx.startNotifications();
+      tx.addEventListener('characteristicvaluechanged', onData);
+      buf = ''; chain = Promise.resolve();
+      setConnected(true, device.name);
+      log('connected to ' + device.name);
+      await send('STATUS', true); await send('LIST', true);
+      poll = setInterval(() => send('STATUS', true), 4000);
+    } catch (e) {
+      log('connect failed: ' + e.message, 'err'); toast('Could not connect');
+      setConnected(false);
+    }
+  }
+
+  function wire() {
+    if (!navigator.bluetooth) { $('banner').style.display = 'block'; $('btnConnect').disabled = true; }
+    $('btnConnect').onclick = connect;
+    $('btnDisconnect').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
+    $('btnWifi').onclick = () => {
+      try { send(P.wifiCommand($('ssid').value.trim(), $('pass').value)); $('pass').value = ''; }
+      catch (e) { toast(e.message); }
+    };
+    $('btnForget').onclick = () => { if (confirm('Forget the saved Wi-Fi on the device?')) send('FORGET'); };
+    $('btnAuto').onclick = () => send('AUTO');
+    $('btnNext').onclick = () => send('NEXT');
+    $('btnReload').onclick = () => { send('RELOAD'); setTimeout(() => send('LIST', true), 2500); };
+    $('btnFlappy').onclick = () => send('GAME flappy');
+    $('btnDino').onclick = () => send('GAME dino');
+    $('btnExit').onclick = () => send('EXIT');
+    $('pad').addEventListener('pointerdown', e => { e.preventDefault(); send('TAP', true); });
+    $('btnRaw').onclick = sendRaw;
+    $('raw').addEventListener('keydown', e => { if (e.key === 'Enter') sendRaw(); });
+    function sendRaw() { const v = $('raw').value.trim(); if (v) { send(v); $('raw').value = ''; } }
+    setConnected(false);
+    if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+  wire();
+})();
+</script>
+</body>
+</html>
