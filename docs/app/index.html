@@ -87,6 +87,7 @@
       <span>IP address</span><span id="sIp">-</span>
       <span>Signal</span><span id="sRssi">-</span>
       <span>Now</span><span id="sMode">-</span>
+      <span>Default eyes</span><span id="sDefault">-</span>
       <span>Touch sensor</span><span id="sTouch">-</span>
       <span>Uptime</span><span id="sUp">-</span>
     </div>
@@ -108,9 +109,11 @@
   <section class="card">
     <h2>Animations</h2>
     <div class="row">
-      <button id="btnAuto" disabled>Auto-play all</button>
+      <button id="btnEyes" class="primary" disabled>Eyes (default)</button>
+      <button id="btnAuto" disabled>Cycle all</button>
       <button id="btnNext" disabled>Next</button>
       <button id="btnReload" disabled>Refresh list</button>
+      <button id="btnDefault" disabled>Make playing the default</button>
     </div>
     <div class="anims" id="anims"><span class="sub">Connect to see the animations on your device.</span></div>
   </section>
@@ -166,11 +169,11 @@
     $('chipText').textContent = on ? 'Connected' + (name ? ' · ' + name : '') : 'Disconnected';
     $('btnConnect').disabled = on;
     $('btnDisconnect').disabled = !on;
-    for (const id of ['btnWifi','btnForget','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnEyes','btnDefault','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     if (!on) {
       $('fwline').textContent = 'Not connected';
-      for (const id of ['sWifi','sSsid','sIp','sRssi','sMode','sTouch','sUp','sBestF','sBestD']) $(id).textContent = '-';
+      for (const id of ['sDefault','sWifi','sSsid','sIp','sRssi','sMode','sTouch','sUp','sBestF','sBestD']) $(id).textContent = '-';
       clearInterval(poll); poll = null;
     }
   }
@@ -221,6 +224,7 @@
     $('sRssi').textContent = d.wifi === '1' ? d.rssi + ' dBm' : '-';
     current = d.mode || '';
     $('sMode').textContent = current.replace(':', ' · ') || '-';
+    $('sDefault').textContent = d.default || '-';
     $('sTouch').textContent = d.touch === '1' ? 'touched' : 'idle';
     $('sUp').textContent = fmtUp(d.up || 0);
     $('sBestF').textContent = d.best_flappy || '0';
@@ -275,6 +279,8 @@
       catch (e) { toast(e.message); }
     };
     $('btnForget').onclick = () => { if (confirm('Forget the saved Wi-Fi on the device?')) send('FORGET'); };
+    $('btnEyes').onclick = () => send('EYES');
+    $('btnDefault').onclick = () => send('DEFAULT');
     $('btnAuto').onclick = () => send('AUTO');
     $('btnNext').onclick = () => send('NEXT');
     $('btnReload').onclick = () => { send('RELOAD'); setTimeout(() => send('LIST', true), 2500); };

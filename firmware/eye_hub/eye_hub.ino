@@ -43,10 +43,13 @@ uint8_t curFrame[FRAME_BYTES];
 int reqGame = 0;               // 1 flappy, 2 dino
 String reqAnim = "";
 bool reqNext = false, reqAuto = false, reqWifi = false, reqReload = false, reqExit = false;
+bool reqMenu = false, reqEyes = false;
+bool cycleAll = false;         // false = loop the default eye animation, true = cycle all animations
+String playingName = "";
 int lastGame = 2;
 
 // touch events (all used from the main task only)
-bool tDown = false, holdFired = false, evPress = false, evTap = false, evHold = false;
+bool tDown = false, holdFired = false, longFired = false, evPress = false, evTap = false, evHold = false, evLong = false;
 uint32_t tDownAt = 0, tLastChange = 0;
 
 // BLE
@@ -108,6 +111,13 @@ void pollSerial() {
 
 bool haveCreds() { return prefs.getString("ssid", "").length() > 0; }
 
+String defaultName() {
+  String d = prefs.getString("def", "");
+  for (int i = 0; i < nameCount; i++) if (names[i] == d) return d;
+  for (int i = 0; i < nameCount; i++) if (names[i] == "test96") return names[i];
+  return nameCount ? names[0] : String("-");
+}
+
 void sendStatus() {
   String s = "STATUS v=" FW_VERSION;
   s += " wifi=" + String(WiFi.status() == WL_CONNECTED ? 1 : 0);
@@ -116,6 +126,7 @@ void sendStatus() {
   s += " rssi=" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0);
   s += " mode=" + modeStr;
   s += " anims=" + String(nameCount);
+  s += " default=" + defaultName();
   s += " touch=" + String(digitalRead(PIN_TOUCH) == HIGH ? 1 : 0);
   s += " best_flappy=" + String(prefs.getUInt("bestF", 0));
   s += " best_dino=" + String(prefs.getUInt("bestD", 0));
@@ -134,7 +145,7 @@ void handleCommand(String line) {
   arg.trim();
 
   if (cmd == "PING") say("PONG");
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST PLAY <name> AUTO NEXT GAME <flappy|dino> TAP EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST PLAY <name> EYES AUTO NEXT DEFAULT [name] MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST ";
@@ -145,6 +156,15 @@ void handleCommand(String line) {
     for (int i = 0; i < nameCount; i++)
       if (names[i].equalsIgnoreCase(arg)) { reqAnim = names[i]; found = true; break; }
     say(found ? "OK play " + reqAnim : "ERR no such animation (is Wi-Fi up?)");
+  } else if (cmd == "EYES") { reqEyes = true; say("OK eyes"); }
+  else if (cmd == "MENU") { reqMenu = true; say("OK menu"); }
+  else if (cmd == "HOLD") { evHold = true; say("OK hold"); }
+  else if (cmd == "DEFAULT") {
+    String n = arg.length() ? arg : playingName;
+    bool found = false;
+    for (int i = 0; i < nameCount; i++)
+      if (names[i].equalsIgnoreCase(n)) { prefs.putString("def", names[i]); found = true; n = names[i]; break; }
+    say(found ? "OK default " + n : "ERR no such animation");
   } else if (cmd == "AUTO") { reqAuto = true; say("OK auto"); }
   else if (cmd == "NEXT") { reqNext = true; say("OK next"); }
   else if (cmd == "GAME") {
@@ -153,7 +173,7 @@ void handleCommand(String line) {
     else if (arg == "dino") { reqGame = 2; say("OK game dino"); }
     else say("ERR unknown game");
   } else if (cmd == "TAP") { evPress = true; evTap = true; say("OK tap"); }
-  else if (cmd == "EXIT") { reqExit = true; reqAuto = true; say("OK exit"); }
+  else if (cmd == "EXIT") { reqExit = true; say("OK exit"); }
   else if (cmd == "WIFI") {
     int bar = arg.indexOf('|');
     if (bar < 1) { say("ERR use: WIFI <ssid>|<password>"); return; }
@@ -175,7 +195,7 @@ void service() {
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b));
 }
 
-bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload; }
+bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes; }
 
 // ---------- touch ----------
 void touchUpdate() {
@@ -184,17 +204,19 @@ void touchUpdate() {
   if (now != tDown && t - tLastChange > 30) {
     tLastChange = t;
     tDown = now;
-    if (now) { tDownAt = t; holdFired = false; evPress = true; }
+    if (now) { tDownAt = t; holdFired = false; longFired = false; evPress = true; }
     else if (!holdFired && t - tDownAt < HOLD_MS) evTap = true;
   }
   if (tDown && !holdFired && t - tDownAt >= HOLD_MS) { holdFired = true; evHold = true; }
+  if (tDown && !longFired && t - tDownAt >= LONG_MS) { longFired = true; evLong = true; }
 }
 
-// tap = next animation, hold = start the other game
+// tap = next animation (when cycling), hold = open the menu
 void navTouch() {
   evPress = false;
-  if (take(evTap)) { reqNext = true; say("EVT touch=tap"); }
-  if (take(evHold)) { lastGame = (lastGame == 1) ? 2 : 1; reqGame = lastGame; say("EVT touch=hold"); }
+  evLong = false;
+  if (take(evTap)) { if (cycleAll || holdName.length()) reqNext = true; say("EVT touch=tap"); }
+  if (take(evHold)) { reqMenu = true; say("EVT touch=hold"); }
 }
 
 // service commands and touch; true if the current activity should stop
@@ -317,6 +339,7 @@ bool decodeFrame(const uint8_t *data, size_t len, size_t &pos) {
 // loops<=0: loop until interrupted
 void playAnim(const String &name, int loops) {
   modeStr = "anim:" + name;
+  playingName = name;
   showLines("Loading...", name.c_str());
   size_t len;
   uint8_t *data = download(String(BASE_URL) + "anims/" + name + ".anim", len);
@@ -349,7 +372,8 @@ void playAnim(const String &name, int loops) {
 bool gameQuit() {
   service();
   touchUpdate();
-  if (take(evHold)) return true;
+  evHold = false;                 // a normal hold must not quit mid-game
+  if (take(evLong)) return true;  // only a long hold (2 s) does
   return reqExit || pendingRequest();
 }
 
@@ -364,17 +388,18 @@ bool gameOver(const char *title, uint32_t score, uint32_t best, bool isNewBest) 
   snprintf(b, sizeof b, isNewBest ? "NEW BEST %lu!" : "Best %lu", (unsigned long)best);
   centerText(b, 42, 1);
   display.setTextSize(1);
-  centerText("tap=retry  hold=exit", 54, 1);
+  centerText("tap=again hold=quit", 54, 1);
   display.display();
   say("EVT game_over score=" + String(score) + " best=" + String(best));
   uint32_t t0 = millis();
-  evPress = evTap = evHold = false;
+  evPress = evTap = evHold = evLong = false;
   while (true) {
     service(); touchUpdate();
     if (reqExit || pendingRequest()) return false;
-    if (take(evHold)) return false;
-    if (millis() - t0 > 600 && take(evTap)) { evPress = false; return true; }
-    if (evPress && millis() - t0 > 600) { /* phone TAP sets press+tap together */ }
+    evLong = false;
+    if (millis() - t0 > 600 && take(evHold)) return false;   // hold = back to eyes
+    if (millis() - t0 > 600) { if (take(evTap)) { evPress = false; return true; } }
+    else { evTap = false; evHold = false; }
     delay(20);
   }
 }
@@ -394,9 +419,9 @@ void gameFlappy() {
     display.clearDisplay();
     centerText("FLAPPY", 10, 2);
     centerText("tap to flap", 36, 1);
-    centerText("hold to exit", 48, 1);
+    centerText("hold 2s = quit", 48, 1);
     display.display();
-    evPress = evTap = evHold = false;
+    evPress = evTap = evHold = evLong = false;
     while (!started) {
       if (gameQuit()) return;
       if (take(evPress)) started = true;
@@ -456,9 +481,9 @@ void gameDino() {
     display.clearDisplay();
     centerText("DINO RUN", 10, 2);
     centerText("tap to jump", 36, 1);
-    centerText("hold to exit", 48, 1);
+    centerText("hold 2s = quit", 48, 1);
     display.display();
-    evPress = evTap = evHold = false;
+    evPress = evTap = evHold = evLong = false;
     while (!started) {
       if (gameQuit()) return;
       if (take(evPress)) started = true;
@@ -523,9 +548,66 @@ void runGame(int g) {
   lastGame = g;
   say("EVT mode=" + modeStr);
   if (g == 1) gameFlappy(); else gameDino();
-  evPress = evTap = evHold = false;
+  evPress = evTap = evHold = evLong = false;
   reqExit = false;
+  cycleAll = false;   // back to the default eyes
+  holdName = "";
   modeStr = "anim";
+}
+
+// ---------- menu ----------
+// Hold the sensor to open. Tap = next item, hold = choose. Closes itself after 8 s.
+void drawMenu(int sel, const char *const *items, int n) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.print("MENU  tap=next hold=OK");
+  for (int i = 0; i < n; i++) {
+    display.setCursor(0, 12 + i * 10);
+    display.print(i == sel ? "> " : "  ");
+    display.print(items[i]);
+  }
+  display.display();
+}
+
+void showInfo() {
+  String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("no WiFi");
+  String ssid = prefs.getString("ssid", "-");
+  showLines("EyeBot " FW_VERSION, bleName.c_str(), ssid.c_str(), ip.c_str());
+  waitService(4000);
+}
+
+void runMenu() {
+  static const char *const items[] = {"Eyes (default)", "All animations", "Flappy", "Dino run", "Info"};
+  const int n = 5;
+  modeStr = "menu";
+  say("EVT mode=menu");
+  int sel = 0;
+  drawMenu(sel, items, n);
+  evPress = evTap = evHold = evLong = false;
+  uint32_t last = millis();
+  while (millis() - last < 8000) {
+    service();
+    touchUpdate();
+    evPress = false; evLong = false;
+    if (pendingRequest()) { modeStr = "anim"; return; }   // a command took over
+    if (take(evTap)) { sel = (sel + 1) % n; drawMenu(sel, items, n); last = millis(); say("EVT menu=" + String(sel)); }
+    if (take(evHold)) {
+      say("EVT menu_pick=" + String(sel));
+      modeStr = "anim";
+      switch (sel) {
+        case 0: cycleAll = false; holdName = ""; break;
+        case 1: cycleAll = true; holdName = ""; break;
+        case 2: reqGame = 1; break;
+        case 3: reqGame = 2; break;
+        case 4: showInfo(); break;
+      }
+      return;
+    }
+    delay(15);
+  }
+  modeStr = "anim";   // timed out: keep whatever was playing
 }
 
 // ---------- Bluetooth ----------
@@ -579,6 +661,13 @@ bool setupDrawn = false;
 // returns true if a request was handled (loop should restart)
 bool handleRequests() {
   if (reqExit) reqExit = false;
+  if (reqMenu) {
+    reqMenu = false;
+    runMenu();
+    setupDrawn = false;
+    return true;
+  }
+  if (reqEyes) { reqEyes = false; cycleAll = false; holdName = ""; }
   if (reqGame) {
     int g = reqGame; reqGame = 0;
     runGame(g);
@@ -598,8 +687,8 @@ bool handleRequests() {
     return true;
   }
   if (reqAnim.length()) { holdName = reqAnim; reqAnim = ""; reqNext = reqAuto = false; return true; }
-  if (reqAuto) { holdName = ""; reqAuto = false; }
-  if (reqNext) { holdName = ""; reqNext = false; }
+  if (reqAuto) { holdName = ""; cycleAll = true; reqAuto = false; }
+  if (reqNext) { holdName = ""; cycleAll = true; reqNext = false; }
   return false;
 }
 
@@ -650,8 +739,10 @@ void loop() {
   }
   if (holdName.length()) {
     playAnim(holdName, 0);
-  } else {
+  } else if (cycleAll) {
     currentIdx = (currentIdx + 1) % nameCount;
     playAnim(names[currentIdx], LOOPS_PER_ANIM);
+  } else {
+    playAnim(defaultName(), 0);   // default: the eye animation, looping
   }
 }

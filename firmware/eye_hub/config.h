@@ -14,7 +14,8 @@
 #define PIN_TOUCH    4      // TTP223 I/O pin  (VCC->3V3, GND->GND)
 
 // Touch timing
-#define HOLD_MS      800    // press longer than this = "hold"
+#define HOLD_MS      800    // press longer than this = "hold" (opens the menu / picks an item)
+#define LONG_MS      2000   // press longer than this = "long hold" (quits a game)
 
 // Bluetooth LE service (custom UUIDs; keep in sync with docs/app/index.html)
 #define BLE_SVC_UUID "7e5a0001-eb0b-4a6e-9c1e-3d1f5c0e1a01"
