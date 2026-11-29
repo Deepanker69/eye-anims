@@ -970,40 +970,47 @@ bool otaRun(const String &path, bool apply) {
 
   say("EVT ota=start version=" + ver + " size=" + String(size));
   otaScreen(("Updating to " + ver).c_str(), 0);
-  if (!http.begin(client, String(BASE_URL) + bin)) return otaFail("download request failed");
-  code = http.GET();
-  if (code != 200) { http.end(); return otaFail("download HTTP " + String(code)); }
-  if ((uint32_t)http.getSize() != size) { http.end(); return otaFail("size differs from manifest"); }
-  if (!Update.begin(size)) { http.end(); return otaFail(String("cannot start: ") + Update.errorString()); }
-
-  mbedtls_sha256_context sha;
-  mbedtls_sha256_init(&sha);
-  mbedtls_sha256_starts(&sha, 0);
-  WiFiClient *stream = http.getStreamPtr();
-  static uint8_t buf[1024];
-  uint32_t got = 0, lastData = millis();
-  int lastPct = -1;
-  while (got < size) {
-    size_t avail = stream->available();
-    if (!avail) {
-      if (!http.connected() || millis() - lastData > 20000) break;
-      delay(2);
-      continue;
-    }
-    size_t n = stream->readBytes(buf, min(avail, min((size_t)sizeof buf, (size_t)(size - got))));
-    if (!n) continue;
-    mbedtls_sha256_update(&sha, buf, n);
-    if (Update.write(buf, n) != n) { Update.abort(); mbedtls_sha256_free(&sha); http.end(); return otaFail("flash write failed"); }
-    got += n;
-    lastData = millis();
-    int pct = (int)((uint64_t)got * 100 / size);
-    if (pct != lastPct && pct % 5 == 0) { lastPct = pct; otaScreen(("Updating to " + ver).c_str(), pct); say("EVT ota=progress pct=" + String(pct)); }
-  }
-  http.end();
+  // Download into the spare slot. Wi-Fi hiccups happen, so a stalled or cut-off download is retried from scratch (up to 3 tries).
   uint8_t digest[32];
-  mbedtls_sha256_finish(&sha, digest);
-  mbedtls_sha256_free(&sha);
-  if (got != size) { Update.abort(); return otaFail("download incomplete"); }
+  bool downloaded = false;
+  static uint8_t buf[1024];
+  for (int attempt = 1; attempt <= 3 && !downloaded; attempt++) {
+    if (attempt > 1) { say("EVT ota=retry attempt=" + String(attempt)); otaScreen("Retrying...", 0); delay(2500); }
+    if (!http.begin(client, String(BASE_URL) + bin)) continue;
+    code = http.GET();
+    if (code != 200) { http.end(); if (code >= 400 && code < 500) return otaFail("download HTTP " + String(code)); continue; }
+    if ((uint32_t)http.getSize() != size) { http.end(); return otaFail("size differs from manifest"); }
+    if (!Update.begin(size)) { http.end(); return otaFail(String("cannot start: ") + Update.errorString()); }
+
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    mbedtls_sha256_starts(&sha, 0);
+    WiFiClient *stream = http.getStreamPtr();
+    uint32_t got = 0, lastData = millis();
+    int lastPct = -1;
+    while (got < size) {
+      size_t avail = stream->available();
+      if (!avail) {
+        if (!http.connected() || millis() - lastData > 20000) break;
+        delay(2);
+        continue;
+      }
+      size_t n = stream->readBytes(buf, min(avail, min((size_t)sizeof buf, (size_t)(size - got))));
+      if (!n) continue;
+      mbedtls_sha256_update(&sha, buf, n);
+      if (Update.write(buf, n) != n) { Update.abort(); mbedtls_sha256_free(&sha); http.end(); return otaFail("flash write failed"); }
+      got += n;
+      lastData = millis();
+      int pct = (int)((uint64_t)got * 100 / size);
+      if (pct != lastPct && pct % 5 == 0) { lastPct = pct; otaScreen(("Updating to " + ver).c_str(), pct); say("EVT ota=progress pct=" + String(pct)); }
+    }
+    http.end();
+    mbedtls_sha256_finish(&sha, digest);
+    mbedtls_sha256_free(&sha);
+    if (got == size) downloaded = true;
+    else Update.abort();   // cut off: throw the partial image away and try again
+  }
+  if (!downloaded) return otaFail("download incomplete");
 
   uint8_t want[32];
   if (fromHex(shaHex, want, 32) != 32 || memcmp(want, digest, 32) != 0) { Update.abort(); return otaFail("hash mismatch"); }

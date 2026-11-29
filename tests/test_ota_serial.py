@@ -111,6 +111,7 @@ d = Dev()
 time.sleep(1.5)
 
 # ---------------------------------------------------------------- baseline
+d.send("SET autoupdate 0"); d.wait("OK autoupdate 0", 0, 8)
 s = d.status()
 check("board answers over the cable", bool(s))
 check("running the cable-flashed 0.4.0", s.get("v") == "0.4.0", s.get("v"))
@@ -120,7 +121,7 @@ pin = (d.ask("PIN", "PIN ", 5) or "").split(" ")[-1]
 check("PIN readable over the cable", pin.isdigit(), pin)
 
 # ---------------------------------------------------------------- check only
-r = d.ask("UPDATE CHECK", "UPDATE current=", 15)
+r = d.ask("UPDATE CHECK", "UPDATE current=", 40)
 check("CHECK sees the newer release 0.4.1", bool(r) and "available=0.4.1" in r and "newer=1" in r, r)
 s = d.status()
 check("CHECK changes nothing", s.get("v") == "0.4.0" and s.get("part") == slot0, str(s.get("v")) + " " + str(s.get("part")))
