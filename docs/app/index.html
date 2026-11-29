@@ -251,6 +251,11 @@
     <label class="row" style="margin-top:14px;color:var(--text);font-size:1rem;gap:10px">
       <input id="flip" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> Flip screen 180°
     </label>
+    <label for="sleepSel">Fall asleep after no touch <span class="sub">(sleeping eyes, wakes on touch)</span></label>
+    <select id="sleepSel" disabled>
+      <option value="0">Never</option><option value="10">10 seconds</option><option value="15">15 seconds</option>
+      <option value="30">30 seconds</option><option value="60">1 minute</option><option value="120">2 minutes</option><option value="300">5 minutes</option>
+    </select>
     <div class="sub" style="margin-top:8px">Saved on the device, so they stay after a restart.</div>
   </section>
 
@@ -362,7 +367,7 @@
     $('chipText').textContent = on ? 'Connected' + (name ? ' · ' + name : '') : 'Disconnected';
     $('btnConnect').disabled = on;
     $('btnDisconnect').disabled = !on;
-    for (const id of ['btnWifi','btnForget','btnUnlock','btnClock','btnWx','btnWxRefresh','city','btnCity','btnEyes','btnDefault','bright','loops','flip','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnUnlock','btnClock','btnWx','btnWxRefresh','city','btnCity','btnEyes','btnDefault','bright','loops','flip','sleepSel','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     if (!on) {
       $('fwline').textContent = 'Not connected';
@@ -458,6 +463,11 @@
       if (d.bright !== undefined) { $('bright').value = d.bright; $('brightVal').textContent = Math.round(d.bright / 2.55) + '%'; }
       if (d.loops !== undefined) { $('loops').value = d.loops; $('loopsVal').textContent = d.loops + '×'; }
       if (d.flip !== undefined) $('flip').checked = d.flip === '1';
+      if (d.sleep !== undefined) {
+        const sel = $('sleepSel');
+        if (![...sel.options].some(o => o.value === d.sleep)) { const o = document.createElement('option'); o.value = d.sleep; o.textContent = d.sleep + ' seconds'; sel.appendChild(o); }
+        if (document.activeElement !== sel) sel.value = d.sleep;
+      }
     }
     $('sTouch').textContent = d.touch === '1' ? 'touched' : 'idle';
     $('sUp').textContent = fmtUp(d.up || 0);
@@ -531,6 +541,7 @@
     slider('bright', 'brightness', 'brightVal', v => Math.round(v / 2.55) + '%');
     slider('loops', 'loops', 'loopsVal', v => v + '×');
     $('flip').onchange = () => send('SET flip ' + ($('flip').checked ? 1 : 0));
+    $('sleepSel').onchange = () => send('SET sleep ' + $('sleepSel').value);
     $('btnClock').onclick = () => send('SHOW clock');
     $('btnWx').onclick = () => send('SHOW weather');
     $('btnWxRefresh').onclick = () => { toast('Fetching weather...'); send('WEATHER'); };

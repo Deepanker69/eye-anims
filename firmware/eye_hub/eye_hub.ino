@@ -83,6 +83,14 @@ bool otaRun(const String &path, bool apply);
 String otaState();
 void otaTick();
 
+// ---- sleep screen: after a while with no interaction the face falls asleep (see runSleepScreen) ----
+int sleepAfterSec = 30;              // 0 = never (setting)
+bool sleeping = false, reqSleep = false;
+volatile bool wakeReq = false;
+volatile uint32_t lastActivity = 0;
+uint32_t wakeAt = 0;
+void markActivity();
+
 // ---- your own animations: phone -> BLE -> flash (LittleFS) ----
 #define UP_RING 8192                       // bytes buffered between the BLE task and the main loop
 #define UP_MAX_NAME 20
@@ -212,6 +220,7 @@ void loadSettings() {
   flipScreen = prefs.getBool("flip", false);
   loopsPerAnim = prefs.getInt("loops", 2);
   autoUpdate = prefs.getBool("autoupd", true);
+  sleepAfterSec = prefs.getInt("sleep", 30);
 }
 
 String defaultName() {
@@ -234,6 +243,8 @@ void sendStatus() {
   s += " autoupdate=" + String(autoUpdate ? 1 : 0);
   s += " part=" + String(esp_ota_get_running_partition()->label);
   s += " ota=" + otaState();
+  s += " sleep=" + String(sleepAfterSec);
+  s += " asleep=" + String(sleeping ? 1 : 0);
   s += " bright=" + String(brightness);
   s += " flip=" + String(flipScreen ? 1 : 0);
   s += " loops=" + String(loopsPerAnim);
@@ -256,6 +267,9 @@ void handleCommand(String line, bool fromBle) {
 
   // Bluetooth is locked until the phone proves it knows the PIN (the serial cable is trusted).
   if (fromBle && !bleAuthed && cmd != "AUTH" && cmd != "PING") { say("ERR locked: send AUTH <pin>"); return; }
+
+  bool passive = cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "FILES" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "AUTH" || cmd == "LOCK";
+  if (!passive) markActivity();
 
   if (cmd == "PING") say("PONG");
   else if (cmd == "AUTH") {
@@ -366,7 +380,7 @@ void handleCommand(String line, bool fromBle) {
       else { pinCode = arg; prefs.putString("pin", pinCode); say("OK pin changed"); }
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UPDATE [CHECK] UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10|autoupdate 0-1> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UPDATE [CHECK] UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10|autoupdate 0-1|sleep 0-3600> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST ";
@@ -396,6 +410,11 @@ void handleCommand(String line, bool fromBle) {
       autoUpdate = val.toInt() != 0;
       prefs.putBool("autoupd", autoUpdate);
       say("OK autoupdate " + String(autoUpdate ? 1 : 0));
+    } else if (key == "sleep") {
+      sleepAfterSec = constrain(val.toInt(), 0, 3600);
+      prefs.putInt("sleep", sleepAfterSec);
+      lastActivity = millis();
+      say("OK sleep " + String(sleepAfterSec));
     } else if (key == "loops") {
       loopsPerAnim = constrain(val.toInt(), 1, 10);
       prefs.putInt("loops", loopsPerAnim);
@@ -467,6 +486,7 @@ void upService() {
     upCrc = crc32Update(upCrc, tmp, n);
     upGot += n;
     upLastData = millis();
+    lastActivity = millis();   // an upload is interaction
     if (upGot - upLastAck >= 1024 && upGot < upSize) { upLastAck = upGot; say("ACK " + String(upGot)); }
   }
   if (upGot >= upSize) {
@@ -487,15 +507,18 @@ void upService() {
   }
 }
 
+void idleTick();
+
 void service() {
   upService();
+  idleTick();
   otaTick();   // runs from every loop that services commands, not just loop(): the player never returns to loop()
   pollSerial();
   char b[CMD_LEN];
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
 }
 
-bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length(); }
+bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq; }
 
 // ---------- touch ----------
 void touchUpdate() {
@@ -504,7 +527,7 @@ void touchUpdate() {
   if (now != tDown && t - tLastChange > 30) {
     tLastChange = t;
     tDown = now;
-    if (now) { tDownAt = t; holdFired = false; longFired = false; evPress = true; }
+    if (now) { tDownAt = t; holdFired = false; longFired = false; evPress = true; markActivity(); }
     else if (!holdFired && t - tDownAt < HOLD_MS) evTap = true;
   }
   if (tDown && !holdFired && t - tDownAt >= HOLD_MS) { holdFired = true; evHold = true; }
@@ -513,6 +536,7 @@ void touchUpdate() {
 
 // tap = next animation (when cycling), hold = open the menu
 void navTouch() {
+  if (millis() - wakeAt < 1200) { evPress = evTap = evHold = evLong = false; return; }   // the touch that woke it does nothing else
   evPress = false;
   evLong = false;
   if (take(evTap)) {
@@ -1052,6 +1076,142 @@ void otaTick() {
   }
 }
 
+// ---------- sleep screen ----------
+void markActivity() { lastActivity = millis(); if (sleeping) wakeReq = true; }   // any touch / real command / connection
+
+// Two closed sleepy eyes, a nose bubble that grows with each breath and finally pops, and floating z z Z.
+// (Ported from sleeping_eyes_bubble.ino.) Shown after `sleepAfterSec` seconds without interaction, until a touch or command.
+static const int SL_EYE_L_X = 34, SL_EYE_R_X = 94, SL_EYE_Y = 15, SL_EYE_HALF_W = 15, SL_EYE_DEPTH = 7;
+static const int SL_NOSE_L_X = 59, SL_NOSE_R_X = 68, SL_NOSE_Y = 34;
+static const uint16_t SL_FRAME_MS = 33, SL_BREATH_MS = 3000, SL_POP_MS = 400, SL_REST_MS = 1200, SL_ZZZ_PERIOD_MS = 5000;
+static const uint8_t SL_BREATHS_BEFORE_POP = 4;
+static const int SL_MIN_R = 2, SL_FIRST_PEAK_R = 6, SL_PEAK_STEP = 2;
+
+static void slClosedEye(int cx, int cy) {
+  for (int dx = -SL_EYE_HALF_W; dx <= SL_EYE_HALF_W; dx++) {
+    float t = (float)dx / SL_EYE_HALF_W;
+    int y = cy + (int)roundf(SL_EYE_DEPTH * (1.0f - t * t));
+    display.drawPixel(cx + dx, y, SSD1306_WHITE);
+    display.drawPixel(cx + dx, y + 1, SSD1306_WHITE);
+  }
+}
+static void slNose(int lift) {
+  int y = SL_NOSE_Y + lift;
+  display.fillRect(SL_NOSE_L_X - 1, y, 3, 2, SSD1306_WHITE);
+  display.fillRect(SL_NOSE_R_X - 1, y, 3, 2, SSD1306_WHITE);
+}
+static void slBubbleCenter(int r, int lift, int &cx, int &cy) {
+  cx = SL_NOSE_R_X + r / 2;
+  cy = SL_NOSE_Y + lift + (r * 7) / 8;
+}
+static void slBubble(int cx, int cy, int r) {
+  if (r <= 2) { display.fillCircle(cx, cy, r, SSD1306_WHITE); return; }
+  display.drawCircle(cx, cy, r, SSD1306_WHITE);
+  if (r >= 5) {                                   // little shine, upper left inside the bubble
+    for (int a = 200; a <= 250; a += 6) {
+      float rad = a * PI / 180.0f;
+      display.drawPixel(cx + (int)roundf((r - 3) * cosf(rad)), cy + (int)roundf((r - 3) * sinf(rad)), SSD1306_WHITE);
+    }
+  }
+}
+static void slPop(int cx, int cy, int r, float p) {   // burst of short lines + droplets, p: 0 -> 1
+  int inner = r + (int)(p * 7), len = 5 - (int)(p * 4);
+  for (int i = 0; i < 8; i++) {
+    float a = i * (TWO_PI / 8.0f) + 0.2f, co = cosf(a), si = sinf(a);
+    display.drawLine(cx + (int)(inner * co), cy + (int)(inner * si), cx + (int)((inner + len) * co), cy + (int)((inner + len) * si), SSD1306_WHITE);
+    if (i % 2 == 0 && p > 0.3f) display.drawPixel(cx + (int)((inner + len + 3) * co), cy + (int)((inner + len + 3) * si), SSD1306_WHITE);
+  }
+}
+static void slZ(int x, int y, int w) {
+  display.drawFastHLine(x, y, w, SSD1306_WHITE);
+  display.drawLine(x + w - 1, y, x, y + w - 1, SSD1306_WHITE);
+  display.drawFastHLine(x, y + w - 1, w, SSD1306_WHITE);
+  if (w >= 8) {
+    display.drawFastHLine(x, y + 1, w, SSD1306_WHITE);
+    display.drawLine(x + w - 2, y, x - 1, y + w - 1, SSD1306_WHITE);
+    display.drawFastHLine(x, y + w - 2, w, SSD1306_WHITE);
+  }
+}
+static void slZzz(uint32_t now) {                 // z, then Z, then Z: each appears in turn and drifts up
+  uint32_t t = now % SL_ZZZ_PERIOD_MS;
+  if (t > SL_ZZZ_PERIOD_MS - 700) return;
+  const int xs[3] = {97, 105, 114}, ys[3] = {54, 40, 26}, ws[3] = {5, 8, 11};
+  const uint32_t start[3] = {0, 900, 1800};
+  for (int i = 0; i < 3; i++) {
+    if (t < start[i]) continue;
+    int drift = (t - start[i]) / 300;
+    if (drift > 4) drift = 4;
+    slZ(xs[i], ys[i] - drift, ws[i]);
+  }
+}
+
+// Draws one frame of the sleep animation. `st` = state machine (0 bubble, 1 pop, 2 rest) kept by the caller.
+static void slFrame(int &st, uint32_t &stateStart, int &popCX, int &popCY, int &popR) {
+  uint32_t now = millis(), elapsed = now - stateStart;
+  int lift = 0, bubbleR = 0;
+  float popP = -1.0f;
+  if (st == 0) {
+    uint32_t breath = elapsed / SL_BREATH_MS;
+    float phase = (elapsed % SL_BREATH_MS) / (float)SL_BREATH_MS;
+    if (breath >= SL_BREATHS_BEFORE_POP - 1 && phase >= 0.5f) {      // peak of the last breath -> pop
+      popR = SL_FIRST_PEAK_R + SL_PEAK_STEP * (SL_BREATHS_BEFORE_POP - 1);
+      slBubbleCenter(popR, 1, popCX, popCY);
+      st = 1; stateStart = now; popP = 0.0f;
+    } else {
+      float peak = SL_FIRST_PEAK_R + SL_PEAK_STEP * (float)breath;
+      float k = (1.0f - cosf(TWO_PI * phase)) * 0.5f;
+      bubbleR = (int)roundf(SL_MIN_R + (peak - SL_MIN_R) * k);
+      lift = (phase > 0.25f && phase < 0.75f) ? 1 : 0;
+    }
+  } else if (st == 1) {
+    if (elapsed >= SL_POP_MS) { st = 2; stateStart = now; }
+    else { popP = elapsed / (float)SL_POP_MS; lift = 1; }
+  } else if (elapsed >= SL_REST_MS) { st = 0; stateStart = now; }
+
+  display.clearDisplay();
+  slClosedEye(SL_EYE_L_X, SL_EYE_Y + lift);
+  slClosedEye(SL_EYE_R_X, SL_EYE_Y + lift);
+  slNose(lift);
+  if (bubbleR > 0) { int cx, cy; slBubbleCenter(bubbleR, lift, cx, cy); slBubble(cx, cy, bubbleR); }
+  if (popP >= 0.0f) slPop(popCX, popCY, popR, popP);
+  slZzz(now);
+  display.display();
+}
+
+void runSleepScreen() {
+  sleeping = true;
+  wakeReq = false;
+  modeStr = "sleep";
+  say("EVT mode=sleep");
+  int st = 0, popCX = 0, popCY = 0, popR = 0;
+  uint32_t stateStart = millis();
+  while (true) {
+    uint32_t t0 = millis();
+    service();
+    touchUpdate();
+    evPress = evTap = evHold = evLong = false;       // while asleep a touch only wakes the robot
+    if (wakeReq || pendingRequest()) break;
+    slFrame(st, stateStart, popCX, popCY, popR);
+    long wait = (long)SL_FRAME_MS - (long)(millis() - t0);
+    if (wait > 0) delay(wait);
+  }
+  sleeping = false;
+  wakeReq = false;
+  wakeAt = millis();
+  evPress = evTap = evHold = evLong = false;
+  modeStr = "anim";
+  say("EVT mode=awake");
+}
+
+// Falls asleep after `sleepAfterSec` of no interaction, but only while showing the eyes / animations
+// (not during games, the menu, clock/weather, uploads or updates).
+void idleTick() {
+  if (sleepAfterSec <= 0 || sleeping || reqSleep || upActive) return;
+  if (!modeStr.startsWith("anim")) return;
+  if (pendingRequest()) return;
+  if (millis() - lastActivity > (uint32_t)sleepAfterSec * 1000UL) reqSleep = true;
+}
+
 // ---------- animation playback ----------
 bool decodeFrame(ByteSrc &s) {
   int n = 0;
@@ -1371,6 +1531,7 @@ class ServerCb : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *s, NimBLEConnInfo &info) override {
     bleConnected = true;
     bleAuthed = false;
+    markActivity();
     s->updateConnParams(info.getConnHandle(), 12, 24, 0, 400);   // 15-30 ms interval, 4 s supervision timeout
   }
   void onDisconnect(NimBLEServer *s, NimBLEConnInfo &info, int reason) override {
@@ -1439,6 +1600,8 @@ bool setupDrawn = false;
 // returns true if a request was handled (loop should restart)
 bool handleRequests() {
   if (reqExit) reqExit = false;
+  if (wakeReq && !sleeping) wakeReq = false;
+  if (reqSleep) { reqSleep = false; runSleepScreen(); return true; }
   if (reqOta.length()) { String p = reqOta; reqOta = ""; otaRun(p, reqOtaApply); return true; }
   if (upDeferred) { upDeferred = false; finalizeUpload(); }
   if (delPending.length()) { LittleFS.remove("/" + delPending + ".anim"); delPending = ""; }
@@ -1497,6 +1660,7 @@ void setup() {
   }
   loadSettings();
   applySettings();
+  lastActivity = millis();
   locLat = prefs.getFloat("lat", locLat);
   locLon = prefs.getFloat("lon", locLon);
   locCity = prefs.getString("city", locCity);

@@ -107,6 +107,13 @@ DRIVER = r"""
     ok('nothing stored after the failed transfer', Object.keys(M.files).length === 0);
     ok('app recovers: send enabled again', await waitFor(() => !$('upSend').disabled));
 
+    // ---------------- sleep setting ----------------
+    ok('sleep setting enabled and shows the device value (45 s is a custom value)', await waitFor(() => !$('sleepSel').disabled && $('sleepSel').value === '45'), $('sleepSel').value);
+    $('sleepSel').value = '60'; $('sleepSel').onchange();
+    ok('choosing "1 minute" sends SET sleep 60', await waitFor(() => M.commands.includes('SET sleep 60')));
+    $('sleepSel').value = '0'; $('sleepSel').onchange();
+    ok('choosing "Never" sends SET sleep 0', await waitFor(() => M.commands.includes('SET sleep 0')));
+
     // ---------------- updates card ----------------
     ok('firmware version shown', $('otaVer').textContent.includes('v0.4.0'), $('otaVer').textContent);
     ok('auto-update checkbox reflects the device', $('otaAuto').checked === true);
