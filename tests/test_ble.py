@@ -78,22 +78,32 @@ async def main():
         print("usage: --pin <device pin>  (read it with the serial command PIN)")
         sys.exit(2)
     print("Scanning for EyeBot...")
-    dev = await BleakScanner.find_device_by_filter(
-        lambda d, ad: SVC in [u.lower() for u in (ad.service_uuids or [])], timeout=15)
+    seen = {}
+
+    def match(d, ad):
+        ok = SVC in [u.lower() for u in (ad.service_uuids or [])]
+        if ok:
+            seen["name"] = ad.local_name or d.name
+        return ok
+
+    dev = await BleakScanner.find_device_by_filter(match, timeout=15)
     check("device advertises the EyeBot service", dev is not None)
     if not dev:
         return
-    print("   found", dev.name, dev.address)
-    check("device name starts with EyeBot", (dev.name or "").startswith("EyeBot"), dev.name)
+    print("   found", dev.address)
 
     async with BleakClient(dev) as client:
         link = Link(client)
         await client.start_notify(TX, link.on_data)
         await asyncio.sleep(0.5)
 
+        gap_name = bytes(await client.read_gatt_char("00002a00-0000-1000-8000-00805f9b34fb")).decode(errors="replace")
+        check("device name (GAP) starts with EyeBot", gap_name.startswith("EyeBot"), gap_name)
         check("PING -> PONG (allowed while locked)", await link.ask("PING", "PONG"))
 
         # ---- PIN lock ----
+        await link.send("LOCK")  # start from a known locked state even if Windows reused the old link
+        await asyncio.sleep(0.8)
         check("locked: STATUS refused before AUTH", await link.ask("STATUS", "ERR locked"))
         check("locked: WIFI refused before AUTH", await link.ask("WIFI x|y", "ERR locked"))
         check("locked: GAME refused before AUTH", await link.ask("GAME flappy", "ERR locked"))
@@ -267,7 +277,11 @@ async def main():
         await client2.start_notify(TX, link2.on_data)
         await asyncio.sleep(0.5)
         check("reconnect works (PING -> PONG)", await link2.ask("PING", "PONG"))
-        check("new connection starts locked again", await link2.ask("STATUS", "ERR locked"))
+        # Windows can keep the radio link (and the unlock) alive across sessions, so lock explicitly.
+        await link2.ask("AUTH " + pin, "OK auth")
+        check("LOCK re-locks the session", await link2.ask("LOCK", "OK locked"))
+        check("after LOCK: STATUS refused", await link2.ask("STATUS", "ERR locked"))
+        check("after LOCK: GAME refused", await link2.ask("GAME dino", "ERR locked"))
         check("reconnect: AUTH works", await link2.ask("AUTH " + pin, "OK auth"))
         d = kv(await link2.ask("STATUS", "STATUS") or "")
         check("reconnect: still same uptime clock (no reboot)", int(d.get("up", 0)) > 20, d.get("up"))

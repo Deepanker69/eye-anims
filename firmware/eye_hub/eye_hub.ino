@@ -69,7 +69,7 @@ static bool take(bool &f) { bool r = f; f = false; return r; }
 // ---------- output helpers ----------
 void say(const String &s) {
   Serial.println(s);
-  bool allow = bleAuthed || s.startsWith("ERR") || s == "OK auth" || s == "PONG";
+  bool allow = bleAuthed || s.startsWith("ERR") || s == "OK auth" || s == "OK locked" || s == "PONG";
   if (bleConnected && pTx && allow) {
     String m = s + "\n";
     for (size_t i = 0; i < m.length(); i += 20) {
@@ -179,6 +179,9 @@ void handleCommand(String line, bool fromBle) {
       if (++badTries >= 5) { badTries = 0; lockUntil = millis() + 30000; }
       say("ERR bad pin");
     }
+  } else if (cmd == "LOCK") {
+    say("OK locked");
+    bleAuthed = false;
   } else if (cmd == "PIN") {
     if (!fromBle && !arg.length()) say("PIN " + pinCode);   // read-out works over the cable only
     else {
@@ -188,7 +191,7 @@ void handleCommand(String line, bool fromBle) {
       else { pinCode = arg; prefs.putString("pin", pinCode); say("OK pin changed"); }
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> PIN <new> PLAY <name> EYES AUTO NEXT DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST ";
@@ -783,8 +786,11 @@ void loop() {
 
   if (!haveCreds()) {
     modeStr = "setup";
-    if (!setupDrawn) {
-      showLines("WiFi not set up", "Open the EyeBot app", bleName.c_str(), (String("PIN ") + pinCode).c_str());
+    static bool shownAuthed = false;
+    if (!setupDrawn || shownAuthed != bleAuthed) {
+      shownAuthed = bleAuthed;
+      if (bleAuthed) showLines("WiFi not set up", "App unlocked!", "Enter your WiFi in", "the app");
+      else showLines("WiFi not set up", "Open the EyeBot app", bleName.c_str(), (String("PIN ") + pinCode).c_str());
       setupDrawn = true;
     }
     waitService(100);
