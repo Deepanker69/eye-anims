@@ -13,6 +13,8 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <ArduinoJson.h>
+#include <time.h>
 #include <NimBLEDevice.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -49,6 +51,24 @@ int loopsPerAnim = 2;          // cycle mode: loops before moving on (setting)
 int brightness = 255;          // 0-255 (setting)
 bool flipScreen = false;       // rotate 180 degrees (setting)
 int lastGame = 2;
+
+// widgets (clock / weather)
+int widgetMode = 0;            // 0 = none, 1 = clock, 2 = weather
+int reqWidget = 0;
+struct Weather {
+  bool valid = false, day = true;
+  float temp = 0, feels = 0, wind = 0, hi = 0, lo = 0;
+  int code = 0, hum = 0;
+  uint32_t last = 0, lastTry = 0;
+} wx;
+float locLat = 28.6139f, locLon = 77.2090f;   // default: New Delhi (change it in the app)
+String locCity = "New Delhi";
+int tzOffset = 19800;                          // seconds from UTC, refreshed from the weather reply
+
+bool fetchWeather();
+void startTime();
+bool timeOk();
+String weatherLine();
 
 // touch events (all used from the main task only)
 bool tDown = false, holdFired = false, longFired = false, evPress = false, evTap = false, evHold = false, evLong = false;
@@ -147,6 +167,7 @@ void sendStatus() {
   s += " mode=" + modeStr;
   s += " anims=" + String(nameCount);
   s += " default=" + defaultName();
+  s += " city=" + locCity;
   s += " bright=" + String(brightness);
   s += " flip=" + String(flipScreen ? 1 : 0);
   s += " loops=" + String(loopsPerAnim);
@@ -179,6 +200,42 @@ void handleCommand(String line, bool fromBle) {
       if (++badTries >= 5) { badTries = 0; lockUntil = millis() + 30000; }
       say("ERR bad pin");
     }
+  } else if (cmd == "SHOW") {
+    arg.toLowerCase();
+    if (arg == "clock") { reqWidget = 1; say("OK show clock"); }
+    else if (arg == "weather") { reqWidget = 2; say("OK show weather"); }
+    else say("ERR use: SHOW clock|weather");
+  } else if (cmd == "WEATHER") {
+    if (!(wx.valid && millis() - wx.last < 60000)) fetchWeather();
+    if (wx.valid) say(weatherLine());
+    else say("ERR weather fetch failed (is Wi-Fi up?)");
+  } else if (cmd == "TIME") {
+    struct tm tmv;
+    if (!timeOk() || !getLocalTime(&tmv, 0)) say("ERR time not synced");
+    else {
+      char b[24];
+      strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S", &tmv);
+      say("TIME " + String(b) + " tz=" + String(tzOffset));
+    }
+  } else if (cmd == "LOC") {
+    int c1 = arg.indexOf(','), c2 = (c1 < 0) ? -1 : arg.indexOf(',', c1 + 1);
+    String a = (c1 < 0) ? "" : arg.substring(0, c1), o = (c2 < 0) ? "" : arg.substring(c1 + 1, c2);
+    a.trim(); o.trim();
+    char *e1 = nullptr, *e2 = nullptr;
+    float la = strtof(a.c_str(), &e1), lo = strtof(o.c_str(), &e2);
+    bool numOk = c2 > 0 && a.length() && o.length() && e1 && e2 && *e1 == 0 && *e2 == 0;
+    if (!numOk || la < -90 || la > 90 || lo < -180 || lo > 180) say("ERR use: LOC <lat>,<lon>,<name>");
+    else {
+      String nm = arg.substring(c2 + 1), clean = "";
+      for (size_t i = 0; i < nm.length(); i++) { char ch = nm[i]; if (ch >= 32 && ch < 127 && ch != ',') clean += ch; }
+      clean.trim();
+      if (clean.length() > 16) clean = clean.substring(0, 16);
+      if (!clean.length()) clean = "My city";
+      locLat = la; locLon = lo; locCity = clean;
+      prefs.putFloat("lat", la); prefs.putFloat("lon", lo); prefs.putString("city", clean);
+      wx.valid = false; wx.lastTry = 0;
+      say("OK loc " + clean);
+    }
   } else if (cmd == "LOCK") {
     say("OK locked");
     bleAuthed = false;
@@ -191,7 +248,7 @@ void handleCommand(String line, bool fromBle) {
       else { pinCode = arg; prefs.putString("pin", pinCode); say("OK pin changed"); }
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST ";
@@ -261,7 +318,7 @@ void service() {
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
 }
 
-bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes; }
+bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes || reqWidget; }
 
 // ---------- touch ----------
 void touchUpdate() {
@@ -281,7 +338,11 @@ void touchUpdate() {
 void navTouch() {
   evPress = false;
   evLong = false;
-  if (take(evTap)) { if (cycleAll || holdName.length()) reqNext = true; say("EVT touch=tap"); }
+  if (take(evTap)) {
+    if (widgetMode) widgetMode = (widgetMode == 1) ? 2 : 1;   // clock <-> weather
+    else if (cycleAll || holdName.length()) reqNext = true;
+    say("EVT touch=tap");
+  }
   if (take(evHold)) { reqMenu = true; say("EVT touch=hold"); }
 }
 
@@ -310,7 +371,7 @@ bool connectWiFi() {
   while (WiFi.status() != WL_CONNECTED) {
     if (interrupted()) return false;
     if (millis() - t0 > 20000) {
-      showLines("WiFi failed", "Check name/password", "Hold touch = game");
+      showLines("WiFi failed", "Check name/password", "Fix it in the app");
       say("EVT wifi=fail");
       WiFi.disconnect();
       waitService(6000);
@@ -319,6 +380,7 @@ bool connectWiFi() {
     delay(100);
   }
   say("EVT wifi=ok ip=" + WiFi.localIP().toString());
+  startTime();
   return true;
 }
 
@@ -384,6 +446,259 @@ bool loadIndex() {
   nameCount = count;
   say("EVT anims=" + String(nameCount));
   return nameCount > 0;
+}
+
+// ---------- clock + weather widgets ----------
+bool timeOk() { return time(nullptr) > 1700000000; }
+
+void startTime() { configTime(tzOffset, 0, "pool.ntp.org", "time.google.com"); }
+
+String weatherLine() {
+  char b[160];
+  snprintf(b, sizeof b, "WEATHER temp=%.1f feels=%.1f code=%d hum=%d wind=%.1f hi=%.1f lo=%.1f day=%d city=%s",
+           wx.temp, wx.feels, wx.code, wx.hum, wx.wind, wx.hi, wx.lo, wx.day ? 1 : 0, locCity.c_str());
+  return String(b);
+}
+
+// Open-Meteo: free, no API key. The reply also tells us the city's UTC offset.
+bool fetchWeather() {
+  wx.lastTry = millis();
+  if (WiFi.status() != WL_CONNECTED) return false;
+  String url = "https://api.open-meteo.com/v1/forecast?latitude=" + String(locLat, 4) + "&longitude=" + String(locLon, 4) +
+               "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day,wind_speed_10m"
+               "&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1";
+  // getString() understands chunked replies (Open-Meteo sends them), unlike our raw download().
+  WiFiClientSecure client;
+  client.setInsecure();   // public data only
+  HTTPClient http;
+  http.setTimeout(15000);
+  if (!http.begin(client, url)) return false;
+  int httpCode = http.GET();
+  if (httpCode != 200) { Serial.printf("weather GET -> %d\n", httpCode); http.end(); return false; }
+  String body = http.getString();
+  http.end();
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, body);
+  if (err) { Serial.printf("weather json error: %s (%u bytes)\n", err.c_str(), (unsigned)body.length()); return false; }
+  JsonObject cur = doc["current"];
+  if (cur.isNull()) return false;
+  wx.temp = cur["temperature_2m"] | 0.0f;
+  wx.feels = cur["apparent_temperature"] | wx.temp;
+  wx.hum = cur["relative_humidity_2m"] | 0;
+  wx.code = cur["weather_code"] | 0;
+  wx.day = (cur["is_day"] | 1) != 0;
+  wx.wind = cur["wind_speed_10m"] | 0.0f;
+  wx.hi = doc["daily"]["temperature_2m_max"][0] | wx.temp;
+  wx.lo = doc["daily"]["temperature_2m_min"][0] | wx.temp;
+  int off = doc["utc_offset_seconds"] | tzOffset;
+  if (off != tzOffset) { tzOffset = off; prefs.putInt("tz", off); }
+  startTime();   // re-applies the (possibly new) offset
+  wx.valid = true;
+  wx.last = millis();
+  say("EVT weather=ok temp=" + String(wx.temp, 1));
+  return true;
+}
+
+void ensureWeather() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  uint32_t now = millis();
+  bool stale = wx.valid && now - wx.last > 15UL * 60UL * 1000UL;
+  bool retry = !wx.valid && (wx.lastTry == 0 || now - wx.lastTry > 15000);
+  if (stale || retry) {
+    if (!wx.valid) showLines("Fetching weather...", locCity.c_str());
+    fetchWeather();
+  }
+}
+
+const char *wxText(int c) {
+  if (c == 0) return "Clear";
+  if (c <= 2) return "Partly cloudy";
+  if (c == 3) return "Overcast";
+  if (c == 45 || c == 48) return "Fog";
+  if (c >= 51 && c <= 57) return "Drizzle";
+  if (c >= 61 && c <= 67) return "Rain";
+  if (c >= 71 && c <= 77) return "Snow";
+  if (c >= 80 && c <= 82) return "Showers";
+  if (c == 85 || c == 86) return "Snow showers";
+  if (c >= 95) return "Thunderstorm";
+  return "Weather";
+}
+
+void cloudShape(int x, int y, uint16_t col, int g) {
+  display.fillCircle(x + 11, y + 22, 8 + g, col);
+  display.fillCircle(x + 23, y + 17, 10 + g, col);
+  display.fillCircle(x + 33, y + 23, 7 + g, col);
+  display.fillRect(x + 11, y + 22 - g, 23, 9 + g * 2, col);
+}
+void drawCloud(int x, int y) { cloudShape(x, y, SSD1306_BLACK, 2); cloudShape(x, y, SSD1306_WHITE, 0); }
+void drawSun(int cx, int cy, int r) {
+  display.fillCircle(cx, cy, r, SSD1306_WHITE);
+  for (int a = 0; a < 8; a++) {
+    float ang = a * PI / 4;
+    display.drawLine(cx + cos(ang) * (r + 2), cy + sin(ang) * (r + 2), cx + cos(ang) * (r + 5), cy + sin(ang) * (r + 5), SSD1306_WHITE);
+  }
+}
+void drawMoon(int cx, int cy, int r) {
+  display.fillCircle(cx, cy, r, SSD1306_WHITE);
+  display.fillCircle(cx + r / 2 + 1, cy - r / 3, r - 1, SSD1306_BLACK);
+}
+
+// icon box is about 46 x 44 at (x, y)
+void drawWxIcon(int code, bool day, int x, int y) {
+  if (code == 0) {
+    if (day) drawSun(x + 22, y + 22, 9); else drawMoon(x + 22, y + 22, 13);
+  } else if (code <= 2) {
+    if (day) drawSun(x + 14, y + 12, 6); else drawMoon(x + 14, y + 12, 8);
+    drawCloud(x + 3, y + 8);
+  } else if (code == 3) {
+    drawCloud(x + 2, y + 6);
+  } else if (code == 45 || code == 48) {
+    for (int i = 0; i < 4; i++) display.drawFastHLine(x + 4 + (i % 2) * 6, y + 12 + i * 7, 32 - (i % 2) * 6, SSD1306_WHITE);
+  } else if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
+    drawCloud(x + 2, y);
+    for (int i = 0; i < 4; i++) {
+      int px = x + 10 + i * 9, py = y + 36 + (i % 2) * 4;
+      display.drawPixel(px, py, SSD1306_WHITE); display.drawPixel(px - 1, py, SSD1306_WHITE);
+      display.drawPixel(px + 1, py, SSD1306_WHITE); display.drawPixel(px, py - 1, SSD1306_WHITE);
+      display.drawPixel(px, py + 1, SSD1306_WHITE);
+    }
+  } else if (code >= 95) {
+    drawCloud(x + 2, y);
+    display.drawLine(x + 24, y + 31, x + 17, y + 38, SSD1306_WHITE);
+    display.drawLine(x + 17, y + 38, x + 25, y + 38, SSD1306_WHITE);
+    display.drawLine(x + 25, y + 38, x + 19, y + 44, SSD1306_WHITE);
+  } else {   // drizzle, rain, showers
+    drawCloud(x + 2, y);
+    for (int i = 0; i < 4; i++) display.drawLine(x + 11 + i * 8, y + 34, x + 8 + i * 8, y + 41, SSD1306_WHITE);
+  }
+}
+
+// Two little eyes that look at the time; they blink, squint when it is hot, shiver when it is cold.
+void drawClockEyes() {
+  uint32_t t = millis();
+  bool hot = wx.valid && wx.temp >= 35, cold = wx.valid && wx.temp <= 10;
+  bool blink = (t % 4200) < 130;
+  int phase = (t / 2500) % 6;
+  int gx = 0, gy = 3;                              // default gaze: down at the time
+  if (phase == 2) { gx = -3; gy = 0; } else if (phase == 4) { gx = 3; gy = -1; }
+  if (cold) gx += (int)((t / 70) % 3) - 1;
+  for (int e = 0; e < 2; e++) {
+    int cx = 14 + e * 22, cy = 9;
+    if (blink) { display.drawFastHLine(cx - 7, cy, 15, SSD1306_WHITE); continue; }
+    display.fillCircle(cx, cy, 8, SSD1306_WHITE);
+    display.fillCircle(cx + gx, cy + gy, 3, SSD1306_BLACK);
+    if (hot) {                                     // squint: eyelid covers the top half
+      display.fillRect(cx - 9, cy - 9, 19, 8, SSD1306_BLACK);
+      display.drawFastHLine(cx - 8, cy - 1, 17, SSD1306_WHITE);
+    }
+  }
+  if (hot) {                                       // sweat drop
+    display.fillCircle(50, 11, 2, SSD1306_WHITE);
+    display.fillTriangle(50, 4, 48, 9, 52, 9, SSD1306_WHITE);
+  }
+}
+
+void drawClock() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  struct tm tmv;
+  if (!timeOk() || !getLocalTime(&tmv, 0)) {
+    drawClockEyes();
+    display.setTextSize(1);
+    centerText("Syncing time...", 34, 1);
+    display.display();
+    return;
+  }
+  drawClockEyes();
+  char d[20];
+  strftime(d, sizeof d, "%a %d %b", &tmv);
+  int16_t x1, y1; uint16_t w, h;
+  display.setTextSize(1);
+  display.getTextBounds(d, 0, 0, &x1, &y1, &w, &h);
+  display.setCursor(127 - w, 5);
+  display.print(d);
+  char tbuf[8];
+  snprintf(tbuf, sizeof tbuf, "%02d%c%02d", tmv.tm_hour, (tmv.tm_sec % 2 == 0) ? ':' : ' ', tmv.tm_min);
+  display.setTextSize(3);
+  display.setCursor(19, 22);
+  display.print(tbuf);
+  display.drawFastHLine(0, 48, tmv.tm_sec * 128 / 60, SSD1306_WHITE);   // seconds bar
+  display.setTextSize(1);
+  if (wx.valid) {
+    char left[24];
+    String desc = String(wxText(wx.code));
+    if (desc.length() > 9) desc = desc.substring(0, 9);
+    snprintf(left, sizeof left, "%dC %s", (int)roundf(wx.temp), desc.c_str());
+    display.setCursor(0, 54);
+    display.print(left);
+    String c = locCity.length() > 9 ? locCity.substring(0, 9) : locCity;
+    display.getTextBounds(c.c_str(), 0, 0, &x1, &y1, &w, &h);
+    display.setCursor(127 - w, 54);
+    display.print(c);
+  } else {
+    display.setCursor(0, 54);
+    display.print("no weather yet");
+  }
+  display.display();
+}
+
+void drawWeather() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print(locCity);
+  struct tm tmv;
+  if (timeOk() && getLocalTime(&tmv, 0)) {
+    char b[8];
+    snprintf(b, sizeof b, "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+    display.setCursor(127 - 30, 0);
+    display.print(b);
+  }
+  if (!wx.valid) {
+    centerText("No weather yet", 28, 1);
+    display.display();
+    return;
+  }
+  drawWxIcon(wx.code, wx.day, 0, 12);
+  display.setTextSize(3);
+  display.setCursor(50, 12);
+  display.print((int)roundf(wx.temp));
+  int cx = display.getCursorX();
+  display.drawCircle(cx + 3, 14, 2, SSD1306_WHITE);
+  display.setTextSize(2);
+  display.setCursor(cx + 8, 12);
+  display.print("C");
+  display.setTextSize(1);
+  display.setCursor(50, 38);
+  display.print(wxText(wx.code));
+  char b[32];
+  snprintf(b, sizeof b, "H%d L%d", (int)roundf(wx.hi), (int)roundf(wx.lo));
+  display.setCursor(50, 48);
+  display.print(b);
+  snprintf(b, sizeof b, "Feels %d  Hum %d%%", (int)roundf(wx.feels), wx.hum);
+  display.setCursor(0, 56);
+  display.print(b);
+  display.display();
+}
+
+// Shows the clock or the weather until something else is requested.
+void runWidget() {
+  say(String("EVT mode=widget:") + (widgetMode == 1 ? "clock" : "weather"));
+  uint32_t lastFrame = 0;
+  while (widgetMode && !pendingRequest()) {
+    service();
+    touchUpdate();
+    navTouch();
+    if (pendingRequest() || !widgetMode) break;
+    modeStr = (widgetMode == 1) ? "widget:clock" : "widget:weather";
+    ensureWeather();
+    if (millis() - lastFrame >= 100) {
+      lastFrame = millis();
+      if (widgetMode == 1) drawClock(); else drawWeather();
+    }
+    delay(10);
+  }
 }
 
 // ---------- animation playback ----------
@@ -618,6 +933,7 @@ void runGame(int g) {
   reqExit = false;
   cycleAll = false;   // back to the default eyes
   holdName = "";
+  widgetMode = 0;
   modeStr = "anim";
 }
 
@@ -629,8 +945,13 @@ void drawMenu(int sel, const char *const *items, int n) {
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(0, 0);
   display.print("MENU  tap=next hold=OK");
-  for (int i = 0; i < n; i++) {
-    display.setCursor(0, 12 + i * 10);
+  const int rows = 5;
+  int top = sel - 2;
+  if (top > n - rows) top = n - rows;
+  if (top < 0) top = 0;
+  for (int r = 0; r < rows && top + r < n; r++) {
+    int i = top + r;
+    display.setCursor(0, 12 + r * 10);
     display.print(i == sel ? "> " : "  ");
     display.print(items[i]);
   }
@@ -644,8 +965,8 @@ void showInfo() {
 }
 
 void runMenu() {
-  static const char *const items[] = {"Eyes (default)", "All animations", "Flappy", "Dino run", "Info"};
-  const int n = 5;
+  static const char *const items[] = {"Eyes (default)", "All animations", "Clock", "Weather", "Flappy", "Dino run", "Info"};
+  const int n = 7;
   modeStr = "menu";
   say("EVT mode=menu");
   int sel = 0;
@@ -662,11 +983,13 @@ void runMenu() {
       say("EVT menu_pick=" + String(sel));
       modeStr = "anim";
       switch (sel) {
-        case 0: cycleAll = false; holdName = ""; break;
-        case 1: cycleAll = true; holdName = ""; break;
-        case 2: reqGame = 1; break;
-        case 3: reqGame = 2; break;
-        case 4: showInfo(); break;
+        case 0: cycleAll = false; holdName = ""; widgetMode = 0; break;
+        case 1: cycleAll = true; holdName = ""; widgetMode = 0; break;
+        case 2: widgetMode = 1; break;
+        case 3: widgetMode = 2; break;
+        case 4: reqGame = 1; break;
+        case 5: reqGame = 2; break;
+        case 6: showInfo(); break;
       }
       return;
     }
@@ -733,7 +1056,8 @@ bool handleRequests() {
     setupDrawn = false;
     return true;
   }
-  if (reqEyes) { reqEyes = false; cycleAll = false; holdName = ""; }
+  if (reqWidget) { widgetMode = reqWidget; reqWidget = 0; }
+  if (reqEyes) { reqEyes = false; cycleAll = false; holdName = ""; widgetMode = 0; }
   if (reqGame) {
     int g = reqGame; reqGame = 0;
     runGame(g);
@@ -752,9 +1076,9 @@ bool handleRequests() {
     if (WiFi.status() == WL_CONNECTED) loadIndex();
     return true;
   }
-  if (reqAnim.length()) { holdName = reqAnim; reqAnim = ""; reqNext = reqAuto = false; return true; }
-  if (reqAuto) { holdName = ""; cycleAll = true; reqAuto = false; }
-  if (reqNext) { holdName = ""; cycleAll = true; reqNext = false; }
+  if (reqAnim.length()) { holdName = reqAnim; reqAnim = ""; reqNext = reqAuto = false; widgetMode = 0; return true; }
+  if (reqAuto) { holdName = ""; cycleAll = true; reqAuto = false; widgetMode = 0; }
+  if (reqNext) { holdName = ""; cycleAll = true; reqNext = false; widgetMode = 0; }
   return false;
 }
 
@@ -772,6 +1096,10 @@ void setup() {
   }
   loadSettings();
   applySettings();
+  locLat = prefs.getFloat("lat", locLat);
+  locLon = prefs.getFloat("lon", locLon);
+  locCity = prefs.getString("city", locCity);
+  tzOffset = prefs.getInt("tz", tzOffset);
   pinCode = prefs.getString("pin", "");
   if (!pinCode.length()) { pinCode = String(random(100000, 1000000)); prefs.putString("pin", pinCode); }
   startBLE();
@@ -800,6 +1128,10 @@ void loop() {
 
   if (WiFi.status() != WL_CONNECTED) {
     connectWiFi();
+    return;
+  }
+  if (widgetMode) {
+    runWidget();
     return;
   }
   if (nameCount == 0) {

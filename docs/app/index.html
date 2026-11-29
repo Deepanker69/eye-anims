@@ -49,7 +49,7 @@
     position:relative; background:var(--card); border:2px solid var(--line); border-top:6px solid var(--c);
     border-radius:20px; padding:16px; margin-bottom:16px; box-shadow:0 6px 0 var(--shadow); }
   .c-conn { --c:#6f95ff; } .c-wifi { --c:#19d3b0; } .c-anim { --c:#ff5fae; }
-  .c-set { --c:#ffb627; } .c-game { --c:#b08cff; } .c-log { --c:#8fa0c8; }
+  .c-set { --c:#ffb627; } .c-game { --c:#b08cff; } .c-log { --c:#8fa0c8; } .c-wid { --c:#4cc9f0; }
 
   button { font:inherit; font-weight:700; color:var(--text); background:transparent;
     border:2px solid var(--c); padding:10px 16px; border-radius:14px; cursor:pointer; min-height:46px;
@@ -95,6 +95,12 @@
   .pad:active:not(:disabled) { transform:translateY(5px) scale(.99); box-shadow:0 2px 0 var(--shadow); }
   .pad:disabled { filter:grayscale(.8); }
 
+  .wx { display:flex; align-items:center; gap:14px; background:var(--bg); border-radius:14px; padding:12px 14px; margin-top:12px; }
+  .wx .big { font-size:2.8rem; line-height:1; }
+  .wx .t { font-size:1.9rem; font-weight:900; line-height:1.1; }
+  .wx .d { color:var(--muted); font-size:.88rem; }
+  #cityResults { display:flex; flex-direction:column; gap:8px; margin-top:10px; }
+  #cityResults button { text-align:left; }
   #log { height:150px; overflow:auto; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; color:var(--muted);
     background:var(--bg); border:2px solid var(--line); border-radius:14px; padding:10px; white-space:pre-wrap; }
   #log .tx { color:#7aa2ff; } #log .err { color:var(--bad); }
@@ -145,6 +151,7 @@
       <span>Signal</span><span id="sRssi">-</span>
       <span>Now</span><span id="sMode">-</span>
       <span>Default eyes</span><span id="sDefault">-</span>
+      <span>City</span><span id="sCity">-</span>
       <span>Touch sensor</span><span id="sTouch">-</span>
       <span>Uptime</span><span id="sUp">-</span>
     </div>
@@ -173,6 +180,23 @@
       <button id="btnDefault" disabled>⭐ Make playing the default</button>
     </div>
     <div class="anims" id="anims"><span class="sub">Connect to see the animations on your device.</span></div>
+  </section>
+
+  <section class="card c-wid">
+    <h2><span class="ico">🕒</span>Clock &amp; weather</h2>
+    <div class="wx" id="wxTile"><span class="big">🌡️</span><div><div class="t" id="wxTemp">--</div><div class="d" id="wxDesc">Connect to the device to see the weather.</div></div></div>
+    <div class="row" style="margin-top:12px">
+      <button id="btnClock" class="primary" disabled>🕒 Show clock</button>
+      <button id="btnWx" disabled>🌤️ Show weather</button>
+      <button id="btnWxRefresh" disabled>🔄 Refresh</button>
+    </div>
+    <label for="city">Your city <span class="sub" id="cityNow"></span></label>
+    <div class="row">
+      <input id="city" autocomplete="off" placeholder="e.g. Pune, London, Tokyo" disabled>
+      <button id="btnCity" disabled style="flex:0 0 auto">🔍 Search</button>
+    </div>
+    <div id="cityResults"></div>
+    <div class="sub" style="margin-top:8px">The device syncs the time from the internet and picks the right timezone from your city. Eyes squint when it's 35°C or hotter.</div>
   </section>
 
   <section class="card c-set">
@@ -220,7 +244,7 @@
   const $ = id => document.getElementById(id);
   const P = window.EyeProto;
 
-  let dragging = false, settingTimer = null;
+  let dragging = false, settingTimer = null, wxAsked = false;
   let device = null, rx = null, tx = null, buf = '', chain = Promise.resolve(), poll = null, current = '';
   const dec = new TextDecoder();
 
@@ -277,12 +301,12 @@
     $('chipText').textContent = on ? 'Connected' + (name ? ' · ' + name : '') : 'Disconnected';
     $('btnConnect').disabled = on;
     $('btnDisconnect').disabled = !on;
-    for (const id of ['btnWifi','btnForget','btnUnlock','btnEyes','btnDefault','bright','loops','flip','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnUnlock','btnClock','btnWx','btnWxRefresh','city','btnCity','btnEyes','btnDefault','bright','loops','flip','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     if (!on) {
       $('fwline').textContent = 'Not connected';
-      for (const id of ['sDefault','sWifi','sSsid','sIp','sRssi','sMode','sTouch','sUp','sBestF','sBestD']) $(id).textContent = '-';
-      clearInterval(poll); poll = null;
+      for (const id of ['sCity','sDefault','sWifi','sSsid','sIp','sRssi','sMode','sTouch','sUp','sBestF','sBestD']) $(id).textContent = '-';
+      clearInterval(poll); poll = null; wxAsked = false;
     }
   }
 
@@ -313,6 +337,8 @@
     if (m.type === 'status') showStatus(m.data);
     else if (m.type === 'list') showList(m.names);
     else if (m.type === 'ok' && m.text === 'auth') onAuthed();
+    else if (m.type === 'ok' && m.text.startsWith('loc ')) { toast('Location saved'); send('WEATHER', true); send('STATUS', true); }
+    else if (m.type === 'weather') showWeather(m.data);
     else if (m.type === 'err') { toast(m.text); if (/pin|locked/.test(m.text)) $('pin').focus(); }
     else if (m.type === 'event') {
       if (m.data.wifi === 'ok') { toast('Wi-Fi connected: ' + m.data.ip); confetti(120); }
@@ -327,6 +353,32 @@
     }
   }
 
+  function showWeather(d) {
+    const w = P.wxInfo(d.code), t = Math.round(+d.temp);
+    $('wxTile').querySelector('.big').textContent = w.emoji;
+    $('wxTemp').textContent = t + '°C  ·  ' + w.text;
+    const hot = +d.temp >= 35 ? '  🥵 eyes are squinting' : (+d.temp <= 10 ? '  🥶 eyes are shivering' : '');
+    $('wxDesc').textContent = (d.city || '') + ' · feels ' + Math.round(+d.feels) + '° · H' + Math.round(+d.hi) + '° L' + Math.round(+d.lo) +
+      '° · 💧' + d.hum + '% · 💨' + Math.round(+d.wind) + ' km/h' + hot;
+  }
+
+  async function searchCity() {
+    const q = $('city').value.trim();
+    const box = $('cityResults'); box.textContent = '';
+    if (!q) { toast('Type a city name'); return; }
+    try {
+      const r = await fetch('https://geocoding-api.open-meteo.com/v1/search?name=' + encodeURIComponent(q) + '&count=6&language=en&format=json');
+      const j = await r.json();
+      if (!j.results || !j.results.length) { box.innerHTML = '<span class="sub">No city found. Try another spelling.</span>'; return; }
+      for (const c of j.results) {
+        const b = document.createElement('button');
+        b.textContent = '📍 ' + [c.name, c.admin1, c.country_code].filter(Boolean).join(', ');
+        b.onclick = () => { try { send(P.locCommand(c.latitude, c.longitude, c.name)); box.textContent = ''; $('city').value = ''; } catch (e) { toast(e.message); } };
+        box.appendChild(b);
+      }
+    } catch (e) { toast('City search needs internet on this phone'); }
+  }
+
   function fmtUp(s) { s = +s; const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? h + 'h ' + m + 'm' : m ? m + 'm ' + (s % 60) + 's' : s + 's'; }
 
   function showStatus(d) {
@@ -338,6 +390,8 @@
     current = d.mode || '';
     $('sMode').textContent = current.replace(':', ' · ') || '-';
     $('sDefault').textContent = d.default || '-';
+    $('sCity').textContent = d.city || '-'; $('cityNow').textContent = d.city ? '(now: ' + d.city + ')' : '';
+    if (d.wifi === '1' && !wxAsked) { wxAsked = true; send('WEATHER', true); }
     if (!dragging) {
       if (d.bright !== undefined) { $('bright').value = d.bright; $('brightVal').textContent = Math.round(d.bright / 2.55) + '%'; }
       if (d.loops !== undefined) { $('loops').value = d.loops; $('loopsVal').textContent = d.loops + '×'; }
@@ -414,6 +468,11 @@
     slider('bright', 'brightness', 'brightVal', v => Math.round(v / 2.55) + '%');
     slider('loops', 'loops', 'loopsVal', v => v + '×');
     $('flip').onchange = () => send('SET flip ' + ($('flip').checked ? 1 : 0));
+    $('btnClock').onclick = () => send('SHOW clock');
+    $('btnWx').onclick = () => send('SHOW weather');
+    $('btnWxRefresh').onclick = () => { toast('Fetching weather...'); send('WEATHER'); };
+    $('btnCity').onclick = searchCity;
+    $('city').addEventListener('keydown', e => { if (e.key === 'Enter') searchCity(); });
     $('btnEyes').onclick = () => send('EYES');
     $('btnDefault').onclick = () => send('DEFAULT');
     $('btnAuto').onclick = () => send('AUTO');

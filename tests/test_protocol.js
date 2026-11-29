@@ -57,4 +57,29 @@ t('wifiCommand validation', () => {
   assert.throws(() => P.wifiCommand('a\nb', 'x'));
   assert.strictEqual(P.wifiCommand('Home', 'p|w with | bars'), 'WIFI Home|p|w with | bars');
 });
+t('WEATHER / TIME lines', () => {
+  const m = P.parseLine('WEATHER temp=31.2 feels=33.0 code=0 hum=40 wind=9.4 hi=35.1 lo=24.0 day=1 city=New Delhi');
+  assert.strictEqual(m.type, 'weather');
+  assert.strictEqual(m.data.city, 'New Delhi');
+  assert.strictEqual(+m.data.temp, 31.2);
+  const tm = P.parseLine('TIME 2026-11-29 18:20:05 tz=19800');
+  assert.strictEqual(tm.type, 'time'); assert.strictEqual(tm.data.tz, '19800');
+});
+t('wxInfo maps WMO codes', () => {
+  assert.strictEqual(P.wxInfo(0).text, 'Clear');
+  assert.strictEqual(P.wxInfo(2).text, 'Partly cloudy');
+  assert.strictEqual(P.wxInfo(63).text, 'Rain');
+  assert.strictEqual(P.wxInfo(95).text, 'Thunderstorm');
+  assert.strictEqual(P.wxInfo(999).text, 'Thunderstorm');
+  assert.strictEqual(P.wxInfo(-1).text, 'Weather');
+});
+t('locCommand builds a clean LOC command', () => {
+  assert.strictEqual(P.locCommand(28.6139, 77.209, 'New Delhi'), 'LOC 28.6139,77.2090,New Delhi');
+  assert.strictEqual(P.locCommand(-33.8688, 151.2093, 'Sydney, NSW'), 'LOC -33.8688,151.2093,Sydney  NSW');
+  assert.strictEqual(P.locCommand(35.6, 139.7, 'Tōkyō'), 'LOC 35.6000,139.7000,Tokyo');
+  assert.strictEqual(P.locCommand(1, 2, '東京'), 'LOC 1.0000,2.0000,My city');
+  assert.strictEqual(P.locCommand(1, 2, 'A very very long city name here').split(',')[2].length <= 16, true);
+  assert.throws(() => P.locCommand(95, 0, 'x'));
+  assert.throws(() => P.locCommand('abc', 0, 'x'));
+});
 console.log('\n' + n + ' tests passed');
