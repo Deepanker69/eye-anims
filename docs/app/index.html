@@ -141,7 +141,7 @@
   </header>
 
   <div class="card" id="banner" role="alert">
-    This browser can't use Bluetooth. Open this page in <b>Chrome</b> on Android or desktop (or Edge). iPhone Safari doesn't support Web Bluetooth.
+    This browser can't use Bluetooth. <b>iPhone:</b> open the robot's own page in Safari, <b>http://eyebot-xxxx.local</b> (the exact name is on the robot's screen: hold the sensor, pick Info), on the same Wi-Fi. Or install the free <b>Bluefy</b> browser and open this page there. <b>Android / PC:</b> use Chrome or Edge.
   </div>
 
   <section class="card c-conn">
@@ -305,6 +305,10 @@
   let dragging = false, settingTimer = null, wxAsked = false;
   let up = null;
   const bus = new EventTarget();
+  // Second way to talk to the robot: plain HTTP over Wi-Fi (works in iPhone Safari). Used when this page was opened from the robot itself.
+  const HTTP_MODE = !!window.EYEBOT_HTTP || /[?&]http=1/.test(location.search);
+  const API = location.origin;
+  let httpKey = null, httpSeq = 0, httpTimer = null, httpFails = 0, httpBusy = false;
   let device = null, rx = null, tx = null, buf = '', chain = Promise.resolve(), poll = null, current = '';
   const dec = new TextDecoder();
 
@@ -374,6 +378,13 @@
   // ---- sending ----
   function send(cmd, quiet) {
     if (!rx) return Promise.resolve();
+    if (HTTP_MODE) {
+      if (!quiet) log('> ' + cmd.replace(/^(WIFI [^|]*\|).*/, '$1••••').replace(/^(PIN ).*/, '$1••••'), 'tx');
+      chain = chain.then(() => fetch(API + '/cmd', { method: 'POST', headers: { 'X-Key': httpKey }, body: cmd })
+        .then(r => { if (r.status === 401) httpLost('Session expired. Connect again.'); }))
+        .catch(e => { log('send failed: ' + e.message, 'err'); });
+      return chain;
+    }
     if (!quiet) log('> ' + cmd.replace(/^(WIFI [^|]*\|).*/, '$1••••').replace(/^(PIN ).*/, '$1••••'), 'tx');
     chain = chain.then(async () => {
       for (const part of P.chunk(cmd + '\n', 20)) {
@@ -479,6 +490,47 @@
     }
   }
 
+  // ---- connect over Wi-Fi (HTTP) ----
+  function httpLost(msg) {
+    clearInterval(httpTimer); httpTimer = null; httpKey = null; rx = null;
+    setConnected(false); log(msg, 'err'); toast(msg);
+  }
+  async function httpPoll() {
+    if (!httpKey || httpBusy) return;
+    httpBusy = true;
+    try {
+      const r = await fetch(API + '/poll?since=' + httpSeq, { headers: { 'X-Key': httpKey }, cache: 'no-store' });
+      if (r.status === 401) { httpBusy = false; return httpLost('Session expired. Connect again.'); }
+      const lines = (await r.text()).split('\n');
+      const m = /^SEQ (\d+)/.exec(lines.shift() || '');
+      if (m) httpSeq = +m[1];
+      lines.forEach(l => { l = l.trim(); if (l) handleLine(l); });
+      httpFails = 0;
+    } catch (e) {
+      if (++httpFails > 8) { httpBusy = false; return httpLost('Lost the connection to the robot'); }
+    }
+    httpBusy = false;
+  }
+  async function connectHttp() {
+    const pin = $('pin').value.trim();
+    if (!pin) { toast('Enter the device PIN first'); $('pin').focus(); return; }
+    $('btnConnect').disabled = true; $('chipText').textContent = 'Connecting...';
+    try {
+      const r = await fetch(API + '/auth', { method: 'POST', body: pin });
+      if (r.status === 429) { toast('Too many wrong PINs. Wait 30 seconds.'); setConnected(false); return; }
+      if (!r.ok) { toast('Wrong PIN'); setConnected(false); $('pin').focus(); return; }
+      const j = await r.json();
+      httpKey = j.key; httpSeq = j.seq; httpFails = 0; httpBusy = false;
+      rx = { http: true }; chain = Promise.resolve();
+      setConnected(true, location.hostname || 'robot');
+      log('connected over Wi-Fi'); toast('Connected 🎉'); confetti(110);
+      clearInterval(httpTimer); httpTimer = setInterval(httpPoll, 700);
+      handleLine('OK auth');
+    } catch (e) {
+      log('connect failed: ' + e.message, 'err'); toast('Could not reach the robot'); setConnected(false);
+    }
+  }
+
   // ---- connect / disconnect ----
   async function connect() {
     try {
@@ -506,12 +558,13 @@
   }
 
   function wire() {
-    if (!navigator.bluetooth) { $('banner').style.display = 'block'; $('btnConnect').disabled = true; }
-    $('btnConnect').onclick = connect;
+    if (!HTTP_MODE && !navigator.bluetooth) { $('banner').style.display = 'block'; $('btnConnect').disabled = true; }
+    $('btnConnect').onclick = HTTP_MODE ? connectHttp : connect;
+    if (HTTP_MODE) { $('btnConnect').textContent = '✨ Connect'; $('fwline').textContent = 'Wi-Fi mode'; }
     $('btnUnlock').onclick = unlock;
     $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') unlock(); });
     try { $('pin').value = localStorage.getItem('eyebotPin') || ''; } catch (e) {}
-    $('btnDisconnect').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
+    $('btnDisconnect').onclick = () => { if (HTTP_MODE) httpLost('Disconnected'); else if (device && device.gatt.connected) device.gatt.disconnect(); };
     $('btnWifi').onclick = () => {
       try { send(P.wifiCommand($('ssid').value.trim(), $('pass').value)); $('pass').value = ''; }
       catch (e) { toast(e.message); }
@@ -551,7 +604,7 @@
     window.EyeBridge = {
       bus, send, toast, confetti, log, polling: true,
       queue(fn) { const p = chain.then(fn); chain = p.catch(() => {}); return p; },
-      up: () => up, connected: () => !!rx,
+      up: () => up, connected: () => !!rx, http: HTTP_MODE,
       pausePoll(pause) { this.polling = !pause; }
     };
     setConnected(false);
