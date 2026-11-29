@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#140f2e">
+<title>EyeBot Animations</title>
+<link rel="icon" href="app/icon.svg" type="image/svg+xml">
+<style>
+  :root { --bg:#140f2e; --bg2:#231552; --card:#1d1745; --line:#3a2f78; --text:#f6f3ff; --muted:#b4acd9; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#fff4dc; --bg2:#ffe3f1; --card:#fff; --line:#f0d9ff; --text:#1a1030; --muted:#5d4f86; }
+  }
+  * { box-sizing:border-box; }
+  html, body { margin:0; color:var(--text); font:16px/1.45 "Trebuchet MS","Segoe UI",system-ui,sans-serif; }
+  body { min-height:100vh; background:
+    radial-gradient(circle at 10% 5%, rgba(255,79,163,.33), transparent 40%),
+    radial-gradient(circle at 92% 12%, rgba(25,211,176,.26), transparent 38%),
+    linear-gradient(160deg, var(--bg), var(--bg2)); background-attachment:fixed; }
+  main { max-width:980px; margin:0 auto; padding:18px 16px 40px; }
+  h1 { margin:6px 0 2px; font-size:2rem; background:linear-gradient(90deg,#ff4fa3,#ffb627,#19d3b0,#7aa2ff,#b08cff);
+       -webkit-background-clip:text; background-clip:text; color:transparent; font-weight:900; }
+  .sub { color:var(--muted); }
+  .bar { display:flex; gap:10px; flex-wrap:wrap; margin:14px 0 18px; }
+  .bar input { flex:1 1 220px; font:inherit; padding:11px 14px; border-radius:14px; border:2px solid var(--line); background:var(--card); color:var(--text); min-height:46px; }
+  .bar a { font-weight:800; text-decoration:none; padding:11px 16px; border-radius:14px; background:#ffb627; color:#1a1030; box-shadow:0 4px 0 rgba(0,0,0,.35); min-height:46px; display:inline-flex; align-items:center; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(250px, 1fr)); gap:14px; }
+  .card { background:var(--card); border:2px solid var(--line); border-top:6px solid var(--c, #7aa2ff); border-radius:18px; padding:12px; box-shadow:0 6px 0 rgba(0,0,0,.35); }
+  .card:nth-child(7n+1) { --c:#6f95ff; } .card:nth-child(7n+2) { --c:#19d3b0; } .card:nth-child(7n+3) { --c:#ff5fae; }
+  .card:nth-child(7n+4) { --c:#ffb627; } .card:nth-child(7n+5) { --c:#b08cff; } .card:nth-child(7n+6) { --c:#3df5a5; } .card:nth-child(7n+7) { --c:#ff8a5b; }
+  canvas { width:100%; aspect-ratio:2/1; image-rendering:pixelated; background:#0a0e1c; border-radius:10px; border:3px solid var(--line); display:block; }
+  .name { font-weight:900; margin-top:8px; display:flex; justify-content:space-between; gap:8px; }
+  .meta { color:var(--muted); font-size:.82rem; }
+  code { background:rgba(255,255,255,.08); padding:2px 7px; border-radius:8px; }
+  #err { color:#ff6b8b; font-weight:700; }
+</style>
+</head>
+<body>
+<main>
+  <h1>EyeBot Animations</h1>
+  <div class="sub" id="count">Loading…</div>
+  <div class="bar">
+    <input id="q" placeholder="Search animations…" autocomplete="off">
+    <a href="app/">Open the control app</a>
+  </div>
+  <div id="err"></div>
+  <div class="grid" id="grid"></div>
+  <p class="sub">To play one on your robot: open the control app, connect, and tap its name (or type <code>PLAY name</code>). Everything here is stored in the cloud library the robot downloads from.</p>
+</main>
+<script src="app/anim.js"></script>
+<script>
+(async () => {
+  const A = window.EyeAnim, grid = document.getElementById('grid'), cards = [];
+  const kb = n => (n / 1024).toFixed(1) + ' KB';
+  function addCard(name, blob) {
+    const { frames, delay } = A.decodeAnim(blob);
+    const card = document.createElement('div'); card.className = 'card'; card.dataset.name = name;
+    const cv = document.createElement('canvas'); cv.width = 128; cv.height = 64;
+    const nm = document.createElement('div'); nm.className = 'name'; nm.textContent = name;
+    const meta = document.createElement('div'); meta.className = 'meta'; meta.textContent = frames.length + ' frames · ' + delay + ' ms · ' + kb(blob.length);
+    card.append(cv, nm, meta); grid.appendChild(card);
+    const ctx = cv.getContext('2d'), img = ctx.createImageData(128, 64);
+    let i = 0, timer = null, last = 0;
+    const draw = ts => {
+      if (ts - last >= delay) { last = ts; A.bitsToRGBA(frames[i % frames.length], img.data); ctx.putImageData(img, 0, 0); i++; }
+      timer = requestAnimationFrame(draw);
+    };
+    new IntersectionObserver(es => es.forEach(e => {            // only animate what is on screen
+      if (e.isIntersecting && !timer) timer = requestAnimationFrame(draw);
+      else if (!e.isIntersecting && timer) { cancelAnimationFrame(timer); timer = null; }
+    })).observe(card);
+    cards.push(card);
+  }
+  try {
+    const names = (await (await fetch('index.txt', { cache: 'no-cache' })).text()).split('\n').map(s => s.trim()).filter(Boolean);
+    document.getElementById('count').textContent = names.length + ' animations';
+    const blobs = await Promise.all(names.map(async n => new Uint8Array(await (await fetch('anims/' + n + '.anim')).arrayBuffer())));
+    names.forEach((n, k) => { try { addCard(n, blobs[k]); } catch (e) { document.getElementById('err').textContent += ' ' + n + ': ' + e.message; } });
+  } catch (e) { document.getElementById('err').textContent = 'Could not load the library: ' + e.message; }
+  document.getElementById('q').addEventListener('input', e => {
+    const q = e.target.value.trim().toLowerCase();
+    cards.forEach(c => { c.style.display = c.dataset.name.toLowerCase().includes(q) ? '' : 'none'; });
+  });
+})();
+</script>
+</body>
+</html>
