@@ -25,6 +25,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "config.h"
+#include "escript.h"
 
 #define SCREEN_W 128
 #define SCREEN_H 64
@@ -72,6 +73,21 @@ String locCity = "New Delhi";
 int tzOffset = 19800;                          // seconds from UTC, refreshed from the weather reply
 
 bool fetchWeather();
+
+// ---- cloud games (EyeScript, see escript.h) ----
+// The list lives in BASE_URL games/index.json. A game is downloaded into RAM when picked, checked (size, SHA-256,
+// full bytecode validation), played, and freed again when the player quits: nothing is written to flash.
+#define MAX_CLOUD_GAMES 24
+#define GAME_CLOUD_BASE 100            // reqGame values >= this are cloud games (index = reqGame - base)
+struct CloudGame { String id, title, file, sha; uint32_t size = 0; };
+CloudGame cloudGames[MAX_CLOUD_GAMES];
+int cloudGameCount = 0;
+bool gamesLoaded = false;
+struct GameHost { bool tap = false, down = false; uint32_t t0 = 0, best = 0; } gHost;
+uint8_t *scriptBuf = nullptr;          // serial-only test upload: SCRIPT BEGIN / DATA / RUN
+size_t scriptSize = 0, scriptGot = 0;
+bool reqScriptTest = false;
+int scriptTestFrames = 0, scriptTestTap = 0;
 
 // ---- over-the-air updates (signed) ----
 String reqOta = "";                 // manifest path to check / apply, set by commands or the auto-updater
@@ -251,6 +267,7 @@ void sendStatus() {
   s += " touch=" + String(digitalRead(PIN_TOUCH) == HIGH ? 1 : 0);
   s += " best_flappy=" + String(prefs.getUInt("bestF", 0));
   s += " best_dino=" + String(prefs.getUInt("bestD", 0));
+  s += " games=" + String(cloudGameCount);
   s += " heap=" + String(ESP.getFreeHeap());
   s += " up=" + String(millis() / 1000);
   say(s);
@@ -268,7 +285,7 @@ void handleCommand(String line, bool fromBle) {
   // Bluetooth is locked until the phone proves it knows the PIN (the serial cable is trusted).
   if (fromBle && !bleAuthed && cmd != "AUTH" && cmd != "PING") { say("ERR locked: send AUTH <pin>"); return; }
 
-  bool passive = cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "FILES" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "AUTH" || cmd == "LOCK";
+  bool passive = cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "FILES" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "AUTH" || cmd == "LOCK" || cmd == "GAMES" || cmd == "SHOT";
   if (!passive) markActivity();
 
   if (cmd == "PING") say("PONG");
@@ -380,7 +397,7 @@ void handleCommand(String line, bool fromBle) {
       else { pinCode = arg; prefs.putString("pin", pinCode); say("OK pin changed"); }
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UPDATE [CHECK] UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10|autoupdate 0-1|sleep 0-3600> <n> MENU GAME <flappy|dino> TAP HOLD EXIT WIFI <ssid>|<pass> FORGET RELOAD");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UPDATE [CHECK] UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10|autoupdate 0-1|sleep 0-3600> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD (serial: SCRIPT BEGIN|DATA|RUN)");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST ";
@@ -433,10 +450,17 @@ void handleCommand(String line, bool fromBle) {
   else if (cmd == "NEXT") { reqNext = true; say("OK next"); }
   else if (cmd == "GAME") {
     arg.toLowerCase();
+    int ci = findCloudGame(arg);
     if (arg == "flappy") { reqGame = 1; say("OK game flappy"); }
     else if (arg == "dino") { reqGame = 2; say("OK game dino"); }
-    else say("ERR unknown game");
-  } else if (cmd == "TAP") { evPress = true; evTap = true; say("OK tap"); }
+    else if (ci >= 0) {
+      if (WiFi.status() != WL_CONNECTED) say("ERR game " + arg + " needs Wi-Fi");
+      else { reqGame = GAME_CLOUD_BASE + ci; say("OK game " + arg); }
+    } else say("ERR unknown game (GAMES lists them)");
+  } else if (cmd == "GAMES") say(gamesLine());
+  else if (cmd == "SHOT") sendShot("SHOT ");
+  else if (cmd == "SCRIPT") scriptCommand(arg, fromBle);
+  else if (cmd == "TAP") { evPress = true; evTap = true; say("OK tap"); }
   else if (cmd == "EXIT") { reqExit = true; say("OK exit"); }
   else if (cmd == "WIFI") {
     int bar = arg.indexOf('|');
@@ -518,7 +542,7 @@ void service() {
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
 }
 
-bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq; }
+bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest; }
 
 // ---------- touch ----------
 void touchUpdate() {
@@ -1452,11 +1476,321 @@ void gameDino() {
   }
 }
 
-void runGame(int g) {
-  modeStr = (g == 1) ? "game:flappy" : "game:dino";
-  lastGame = g;
+// ---------- cloud games (EyeScript) ----------
+int findCloudGame(const String &id) {
+  for (int i = 0; i < cloudGameCount; i++) if (cloudGames[i].id == id) return i;
+  return -1;
+}
+
+// "GAMES flappy:Flappy:board,dino:Dino run:board,stack:Stack:cloud"  (cloud = downloaded when played, needs Wi-Fi)
+String gamesLine() {
+  String s = "GAMES flappy:Flappy:board,dino:Dino run:board";
+  for (int i = 0; i < cloudGameCount; i++) s += "," + cloudGames[i].id + ":" + cloudGames[i].title + ":cloud";
+  return s;
+}
+
+bool safeGameFile(const String &f) {
+  if (f.length() < 5 || f.length() > 40 || f.indexOf("..") >= 0 || !f.endsWith(".eyg")) return false;
+  for (size_t i = 0; i < f.length(); i++) { char ch = f[i]; if (!(isAlphaNumeric(ch) || ch == '-' || ch == '_' || ch == '.')) return false; }
+  return true;
+}
+
+// Reads the game list. Entries this firmware cannot run (newer format / needs newer firmware) or that look wrong are skipped.
+bool loadGames() {
+  size_t len = 0;
+  uint8_t *buf = download(String(BASE_URL) + "games/index.json", len);
+  if (!buf) { say("EVT games=fail"); return false; }
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, (const char *)buf, len);
+  free(buf);
+  if (err) { say("EVT games=bad"); return false; }
+  int n = 0;
+  for (JsonObject g : doc["games"].as<JsonArray>()) {
+    if (n >= MAX_CLOUD_GAMES) break;
+    String id = g["id"] | "", title = g["title"] | "", file = g["file"] | "", sha = g["sha256"] | "", fw = g["fw"] | "0.0.0";
+    uint32_t size = g["size"] | 0;
+    int fmt = g["format"] | 0;
+    String low = id; low.toLowerCase();
+    if (fmt != ES_FORMAT_VERSION || cmpVersion(fw, FW_VERSION) > 0) continue;
+    if (!validAnimName(id) || id != low || id.length() > 12 || id == "flappy" || id == "dino") continue;
+    if (!title.length() || title.length() > ES_TITLE_LEN || title.indexOf(',') >= 0 || title.indexOf(':') >= 0) continue;
+    if (sha.length() != 64 || size < ES_HEADER_SIZE + 4 || size > ES_MAX_FILE || !safeGameFile(file)) continue;
+    cloudGames[n].id = id; cloudGames[n].title = title; cloudGames[n].file = file;
+    cloudGames[n].sha = sha; cloudGames[n].size = size;
+    n++;
+  }
+  cloudGameCount = n;
+  gamesLoaded = true;
+  say("EVT games=" + String(n));
+  return true;
+}
+
+bool sha256Matches(const uint8_t *p, size_t n, const String &hex) {
+  uint8_t got[32], want[32];
+  mbedtls_sha256_context c;
+  mbedtls_sha256_init(&c);
+  mbedtls_sha256_starts(&c, 0);
+  mbedtls_sha256_update(&c, p, n);
+  mbedtls_sha256_finish(&c, got);
+  mbedtls_sha256_free(&c);
+  return fromHex(hex, want, 32) == 32 && memcmp(got, want, 32) == 0;
+}
+
+void sendShot(const char *prefix) {   // the 1024-byte screen buffer as hex (tests compare it with the PC renderer)
+  static const char hx[] = "0123456789abcdef";
+  const uint8_t *b = display.getBuffer();
+  String s;
+  s.reserve(2048 + 16);
+  s = prefix;
+  for (int i = 0; i < FRAME_BYTES; i++) { s += hx[b[i] >> 4]; s += hx[b[i] & 15]; }
+  say(s);
+}
+
+// Drawing for games. Every value is clamped first so a game cannot overflow the 16-bit graphics code.
+// Must match Screen / VM.native in tools/eyescript.py pixel for pixel.
+static inline int16_t esCl(int32_t v, int32_t lo = -1000, int32_t hi = 1000) { return (int16_t)(v < lo ? lo : (v > hi ? hi : v)); }
+static inline uint16_t esColor(int32_t c) { return c == 0 ? SSD1306_BLACK : (c == 2 ? SSD1306_INVERSE : SSD1306_WHITE); }
+static void esText(int16_t x, int16_t y, const char *s, size_t n, uint8_t size) {
+  for (size_t i = 0; i < n; i++, x += 6 * size) display.drawChar(x, y, (unsigned char)s[i], SSD1306_WHITE, SSD1306_WHITE, size);
+}
+
+int32_t esHostNative(EsVm &vm, uint8_t id, const int32_t *a) {
+  switch (id) {
+    case N_CLS: display.clearDisplay(); break;
+    case N_PIXEL: display.drawPixel(esCl(a[0]), esCl(a[1]), esColor(a[2])); break;
+    case N_LINE: display.drawLine(esCl(a[0]), esCl(a[1]), esCl(a[2]), esCl(a[3]), esColor(a[4])); break;
+    case N_RECT: case N_FRECT: {
+      int16_t w = esCl(a[2], 0), h = esCl(a[3], 0);
+      if (w > 0 && h > 0) {
+        if (id == N_RECT) display.drawRect(esCl(a[0]), esCl(a[1]), w, h, esColor(a[4]));
+        else display.fillRect(esCl(a[0]), esCl(a[1]), w, h, esColor(a[4]));
+      }
+      break;
+    }
+    case N_CIRCLE: case N_FCIRCLE: {
+      int16_t r = esCl(a[2], -1, 200);
+      if (r >= 0) {
+        if (id == N_CIRCLE) display.drawCircle(esCl(a[0]), esCl(a[1]), r, esColor(a[3]));
+        else display.fillCircle(esCl(a[0]), esCl(a[1]), r, esColor(a[3]));
+      }
+      break;
+    }
+    case N_TRI: {
+      int16_t p[6];
+      for (int i = 0; i < 6; i++) p[i] = esCl(a[i]);
+      uint16_t c = esColor(a[6]);
+      display.drawLine(p[0], p[1], p[2], p[3], c);
+      display.drawLine(p[2], p[3], p[4], p[5], c);
+      display.drawLine(p[4], p[5], p[0], p[1], c);
+      break;
+    }
+    case N_FTRI: display.fillTriangle(esCl(a[0]), esCl(a[1]), esCl(a[2]), esCl(a[3]), esCl(a[4]), esCl(a[5]), esColor(a[6])); break;
+    case N_TEXT:
+      if (a[2] >= 0 && a[2] < vm.nstrings) esText(esCl(a[0]), esCl(a[1]), (const char *)vm.strings[a[2]].p, vm.strings[a[2]].a, esCl(a[3], 1, 4));
+      break;
+    case N_NUM: {
+      char b[16];
+      int n = snprintf(b, sizeof b, "%ld", (long)a[2]);
+      esText(esCl(a[0]), esCl(a[1]), b, n, esCl(a[3], 1, 4));
+      break;
+    }
+    case N_CTEXT:
+      if (a[1] >= 0 && a[1] < vm.nstrings) {
+        int sz = esCl(a[2], 1, 4), n = vm.strings[a[1]].a;
+        esText((int16_t)((SCREEN_W - n * 6 * sz) / 2), esCl(a[0]), (const char *)vm.strings[a[1]].p, n, sz);
+      }
+      break;
+    case N_DRAW:
+      if (a[2] >= 0 && a[2] < vm.nsprites) {
+        const EsBlob &s = vm.sprites[a[2]];
+        int16_t x = esCl(a[0]), y = esCl(a[1]);
+        uint16_t c = esColor(a[3]);
+        int bw = (s.a + 7) / 8;
+        for (int j = 0; j < s.b; j++)
+          for (int i = 0; i < s.a; i++)
+            if (s.p[j * bw + i / 8] & (0x80 >> (i & 7))) display.drawPixel(x + i, y + j, c);
+      }
+      break;
+    case N_GETPX: return (a[0] >= 0 && a[0] < SCREEN_W && a[1] >= 0 && a[1] < SCREEN_H && display.getPixel(a[0], a[1])) ? 1 : 0;
+    case N_TAP: return gHost.tap ? 1 : 0;
+    case N_DOWN: return gHost.down ? 1 : 0;
+    case N_MS: return (int32_t)(millis() - gHost.t0);
+    case N_BEST: return (int32_t)gHost.best;
+    case N_PRINT: {   // snprintf: the core's String(long) prints INT32_MIN wrongly
+      char b[24];
+      snprintf(b, sizeof b, "EVT print=%ld", (long)a[0]);
+      say(b);
+      break;
+    }
+  }
+  return 0;
+}
+
+String gameBestKey(const String &id) {   // NVS keys are max 15 chars: use a hash of the game id
+  char k[12];
+  snprintf(k, sizeof k, "gb%08lx", (unsigned long)esCrc32((const uint8_t *)id.c_str(), id.length()));
+  return String(k);
+}
+
+void gameErrorScreen(EsVm &vm, uint8_t err, const char *where) {
+  say("EVT game_error=" + String(esErrName(err)) + " pc=" + String(vm.errPc) + " in=" + where);
+  showLines("Game error", esErrName(err), (String("in ") + where + " at " + String(vm.errPc)).c_str(), "back to eyes...");
+  waitService(2500);
+}
+
+// Plays a loaded game until the player quits (long hold) or a command takes over.
+void playScript(EsVm &vm, const String &id) {
+  String key = gameBestKey(id);
+  uint32_t best = prefs.getUInt(key.c_str(), 0);
+  gHost.best = best;
+  vm.rng = esp_random() | 1;
+  uint32_t frameMs = 1000 / vm.fps;
+  String upper = String(vm.title);
+  upper.toUpperCase();
+  bool again = true;
+  while (again) {
+    display.clearDisplay();
+    centerText(vm.title, 10, strlen(vm.title) <= 10 ? 2 : 1);
+    centerText("tap to start", 36, 1);
+    centerText("hold 2s = quit", 48, 1);
+    display.display();
+    evPress = evTap = evHold = evLong = false;
+    bool started = false;
+    while (!started) {
+      if (gameQuit()) return;
+      if (take(evPress)) started = true;
+      delay(20);
+    }
+    evTap = false;
+    gHost.t0 = millis();
+    gHost.tap = gHost.down = false;
+    display.clearDisplay();
+    EsStatus st = esStart(vm);
+    if (st == ES_ERROR) { gameErrorScreen(vm, vm.err, "init"); return; }
+    while (st == ES_DONE) {
+      uint32_t t0 = millis();
+      if (gameQuit()) return;
+      gHost.tap = take(evPress);
+      gHost.down = tDown;
+      evTap = false;
+      st = esUpdate(vm);
+      display.display();
+      if (st == ES_ERROR) { gameErrorScreen(vm, vm.err, "update"); return; }
+      long wait = (long)frameMs - (long)(millis() - t0);
+      if (wait > 0) delay(wait);
+    }
+    uint32_t score = vm.score < 0 ? 0 : (uint32_t)vm.score;
+    bool nb = score > best;
+    if (nb) { best = score; prefs.putUInt(key.c_str(), best); gHost.best = best; }
+    String head = upper.length() <= 9 ? upper + " - GAME OVER" : String("GAME OVER");
+    again = gameOver(head.c_str(), score, best, nb);
+  }
+}
+
+// Downloads the game into RAM, checks it, plays it and frees it again ("play and forget").
+void runCloudGame(int i) {
+  if (i < 0 || i >= cloudGameCount) return;
+  CloudGame g = cloudGames[i];   // copy: a RELOAD during play may rewrite the list
+  modeStr = "game:" + g.id;
   say("EVT mode=" + modeStr);
-  if (g == 1) gameFlappy(); else gameDino();
+  if (WiFi.status() != WL_CONNECTED) {
+    showLines("No Wi-Fi", g.title.c_str(), "This game downloads", "when you play it");
+    waitService(2500);
+    return;
+  }
+  showLines("Loading game...", g.title.c_str(), "", "(needs Wi-Fi)");
+  size_t len = 0;
+  uint8_t *buf = download(String(BASE_URL) + "games/" + g.file, len);
+  if (!buf) { say("ERR game download failed"); showLines("Download failed", g.title.c_str(), "check Wi-Fi"); waitService(2000); return; }
+  if (len != g.size || !sha256Matches(buf, len, g.sha)) {
+    free(buf);
+    say("ERR game file damaged (size/hash)");
+    showLines("Game file damaged", g.title.c_str(), "try again later");
+    waitService(2000);
+    return;
+  }
+  EsVm vm;
+  uint8_t rc = esLoad(vm, buf, len);
+  if (rc != ES_OK) { gameErrorScreen(vm, rc, "load"); free(buf); return; }
+  say("EVT game=loaded id=" + g.id + " bytes=" + String((unsigned)len) + " heap=" + String(ESP.getFreeHeap()));
+  playScript(vm, g.id);
+  esFree(vm);
+  free(buf);
+  say("EVT game=closed id=" + g.id);
+}
+
+// Serial-only developer/test commands: SCRIPT BEGIN <size> | SCRIPT DATA <hex> | SCRIPT RUN <frames> <tapEvery>
+void scriptCommand(String arg, bool fromBle) {
+  if (fromBle) { say("ERR SCRIPT works over the USB cable only"); return; }
+  int sp = arg.indexOf(' ');
+  String sub = sp < 0 ? arg : arg.substring(0, sp), rest = sp < 0 ? "" : arg.substring(sp + 1);
+  sub.toUpperCase();
+  rest.trim();
+  if (sub == "BEGIN") {
+    long n = rest.toInt();
+    if (n < ES_HEADER_SIZE + 4 || n > ES_MAX_FILE) { say("ERR size"); return; }
+    free(scriptBuf);
+    scriptBuf = (uint8_t *)malloc(n);
+    if (!scriptBuf) { scriptSize = 0; say("ERR no memory"); return; }
+    scriptSize = n; scriptGot = 0;
+    say("OK script begin " + String(n));
+  } else if (sub == "DATA") {
+    if (!scriptBuf) { say("ERR no SCRIPT BEGIN"); return; }
+    size_t k = rest.length() / 2;
+    if (rest.length() % 2 || scriptGot + k > scriptSize) { say("ERR data"); return; }
+    if (fromHex(rest, scriptBuf + scriptGot, k) != k) { say("ERR hex"); return; }
+    scriptGot += k;
+    say("OK script " + String((unsigned)scriptGot));
+  } else if (sub == "RUN") {
+    if (!scriptBuf || scriptGot != scriptSize) { say("ERR script incomplete"); return; }
+    int frames = 0, tap = 0;
+    sscanf(rest.c_str(), "%d %d", &frames, &tap);
+    scriptTestFrames = constrain(frames, 0, 100000);
+    scriptTestTap = constrain(tap, 0, 100000);
+    reqScriptTest = true;
+    say("OK script run");
+  } else say("ERR use: SCRIPT BEGIN <size> | DATA <hex> | RUN <frames> <tapEvery>");
+}
+
+// Runs the uploaded script headless with scripted taps, then reports the result and the final screen.
+void runScriptTest() {
+  EsVm vm;
+  modeStr = "game:test";
+  uint8_t rc = esLoad(vm, scriptBuf, scriptSize);
+  if (rc != ES_OK) {
+    say("EVT script=end status=load frames=0 score=0 err=" + String(rc) + " pc=" + String(vm.errPc));
+    modeStr = "anim";
+    return;
+  }
+  gHost.best = 0; gHost.t0 = millis(); gHost.tap = gHost.down = false;
+  display.clearDisplay();
+  EsStatus st = esStart(vm);
+  int f = 0;
+  while (st == ES_DONE && f < scriptTestFrames) {
+    bool t = scriptTestTap > 0 && f % scriptTestTap == 0;
+    gHost.tap = gHost.down = t;
+    st = esUpdate(vm);
+    f++;
+    yield();
+  }
+  const char *sn = st == ES_DONE ? "done" : (st == ES_GAMEOVER ? "gameover" : "error");
+  char b[96];
+  snprintf(b, sizeof b, "EVT script=end status=%s frames=%d score=%ld err=%u pc=%u", sn, f, (long)vm.score, vm.err, vm.errPc);
+  say(b);
+  sendShot("SCRIPTSHOT ");
+  display.display();
+  esFree(vm);
+  modeStr = "anim";
+}
+
+void runGame(int g) {
+  lastGame = g;
+  if (g >= GAME_CLOUD_BASE) runCloudGame(g - GAME_CLOUD_BASE);
+  else {
+    modeStr = (g == 1) ? "game:flappy" : "game:dino";
+    say("EVT mode=" + modeStr);
+    if (g == 1) gameFlappy(); else gameDino();
+  }
   evPress = evTap = evHold = evLong = false;
   reqExit = false;
   cycleAll = false;   // back to the default eyes
@@ -1467,23 +1801,64 @@ void runGame(int g) {
 
 // ---------- menu ----------
 // Hold the sensor to open. Tap = next item, hold = choose. Closes itself after 8 s.
-void drawMenu(int sel, const char *const *items, int n) {
+// tags (optional): short text shown at the right end of a row, e.g. "WiFi" for games that download when played.
+void drawMenu(const char *header, int sel, const char *const *items, const char *const *tags, int n) {
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
+  display.setTextWrap(false);
   display.setCursor(0, 0);
-  display.print("MENU  tap=next hold=OK");
+  display.print(header);
   const int rows = 5;
   int top = sel - 2;
   if (top > n - rows) top = n - rows;
   if (top < 0) top = 0;
   for (int r = 0; r < rows && top + r < n; r++) {
     int i = top + r;
+    const char *tag = (tags && tags[i]) ? tags[i] : nullptr;
+    int maxChars = 19 - (tag ? (int)strlen(tag) + 1 : 0);
     display.setCursor(0, 12 + r * 10);
     display.print(i == sel ? "> " : "  ");
-    display.print(items[i]);
+    for (int k = 0; items[i][k] && k < maxChars; k++) display.print(items[i][k]);
+    if (tag) { display.setCursor(SCREEN_W - 6 * strlen(tag), 12 + r * 10); display.print(tag); }
   }
+  display.setTextWrap(true);
   display.display();
+}
+
+// Shows a list; returns the chosen index, or -1 if it timed out or a command took over.
+int runList(const char *header, const char *const *items, const char *const *tags, int n) {
+  int sel = 0;
+  drawMenu(header, sel, items, tags, n);
+  evPress = evTap = evHold = evLong = false;
+  uint32_t last = millis();
+  while (millis() - last < 8000) {
+    service();
+    touchUpdate();
+    evPress = false; evLong = false;
+    if (pendingRequest()) return -1;
+    if (take(evTap)) { sel = (sel + 1) % n; drawMenu(header, sel, items, tags, n); last = millis(); say("EVT menu=" + String(sel)); }
+    if (take(evHold)) { say("EVT menu_pick=" + String(sel)); return sel; }
+    delay(15);
+  }
+  return -1;
+}
+
+// Built-in games first (always work, no Wi-Fi), then the cloud games (downloaded when picked).
+void runGamesMenu() {
+  const char *items[2 + MAX_CLOUD_GAMES + 1], *tags[2 + MAX_CLOUD_GAMES + 1];
+  int n = 0;
+  items[n] = "Flappy"; tags[n++] = nullptr;
+  items[n] = "Dino run"; tags[n++] = nullptr;
+  for (int i = 0; i < cloudGameCount; i++) { items[n] = cloudGames[i].title.c_str(); tags[n++] = "WiFi"; }
+  items[n] = "< Back"; tags[n++] = nullptr;
+  modeStr = "menu:games";
+  say("EVT mode=menu:games");
+  int pick = runList("GAMES tap=next hold=OK", items, tags, n);
+  modeStr = "anim";
+  if (pick == 0) reqGame = 1;
+  else if (pick == 1) reqGame = 2;
+  else if (pick >= 2 && pick < n - 1) reqGame = GAME_CLOUD_BASE + (pick - 2);
 }
 
 void showInfo() {
@@ -1493,37 +1868,19 @@ void showInfo() {
 }
 
 void runMenu() {
-  static const char *const items[] = {"Eyes (default)", "All animations", "Clock", "Weather", "Flappy", "Dino run", "Info"};
-  const int n = 7;
+  static const char *const items[] = {"Eyes (default)", "All animations", "Clock", "Weather", "Games", "Info"};
   modeStr = "menu";
   say("EVT mode=menu");
-  int sel = 0;
-  drawMenu(sel, items, n);
-  evPress = evTap = evHold = evLong = false;
-  uint32_t last = millis();
-  while (millis() - last < 8000) {
-    service();
-    touchUpdate();
-    evPress = false; evLong = false;
-    if (pendingRequest()) { modeStr = "anim"; return; }   // a command took over
-    if (take(evTap)) { sel = (sel + 1) % n; drawMenu(sel, items, n); last = millis(); say("EVT menu=" + String(sel)); }
-    if (take(evHold)) {
-      say("EVT menu_pick=" + String(sel));
-      modeStr = "anim";
-      switch (sel) {
-        case 0: cycleAll = false; holdName = ""; widgetMode = 0; break;
-        case 1: cycleAll = true; holdName = ""; widgetMode = 0; break;
-        case 2: widgetMode = 1; break;
-        case 3: widgetMode = 2; break;
-        case 4: reqGame = 1; break;
-        case 5: reqGame = 2; break;
-        case 6: showInfo(); break;
-      }
-      return;
-    }
-    delay(15);
+  int sel = runList("MENU  tap=next hold=OK", items, nullptr, 6);
+  modeStr = "anim";   // timed out / a command took over: keep whatever was playing
+  switch (sel) {
+    case 0: cycleAll = false; holdName = ""; widgetMode = 0; break;
+    case 1: cycleAll = true; holdName = ""; widgetMode = 0; break;
+    case 2: widgetMode = 1; break;
+    case 3: widgetMode = 2; break;
+    case 4: runGamesMenu(); break;
+    case 5: showInfo(); break;
   }
-  modeStr = "anim";   // timed out: keep whatever was playing
 }
 
 // ---------- Bluetooth ----------
@@ -1603,6 +1960,7 @@ bool handleRequests() {
   if (wakeReq && !sleeping) wakeReq = false;
   if (reqSleep) { reqSleep = false; runSleepScreen(); return true; }
   if (reqOta.length()) { String p = reqOta; reqOta = ""; otaRun(p, reqOtaApply); return true; }
+  if (reqScriptTest) { reqScriptTest = false; runScriptTest(); return true; }
   if (upDeferred) { upDeferred = false; finalizeUpload(); }
   if (delPending.length()) { LittleFS.remove("/" + delPending + ".anim"); delPending = ""; }
   if (reqMenu) {
@@ -1628,7 +1986,7 @@ bool handleRequests() {
   }
   if (reqReload) {
     reqReload = false;
-    if (WiFi.status() == WL_CONNECTED) loadIndex();
+    if (WiFi.status() == WL_CONNECTED) { loadIndex(); loadGames(); }
     return true;
   }
   if (reqAnim.length()) { holdName = reqAnim; reqAnim = ""; reqNext = reqAuto = false; widgetMode = 0; return true; }
@@ -1704,7 +2062,7 @@ void loop() {
     if (!loadIndex()) {
       showLines("No index found", "check BASE_URL");
       waitService(4000);
-    }
+    } else if (!gamesLoaded) loadGames();   // a missing game list is not fatal: built-in games still work
     return;
   }
   if (holdName.length()) {

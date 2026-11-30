@@ -35,9 +35,11 @@
     }
     if (!state.authed) return notify('ERR locked: send AUTH <pin>');
     switch (cmd) {
-      case 'STATUS': return notify('STATUS v=0.4.0 wifi=1 ssid=Mock Net ip=1.2.3.4 rssi=-50 mode=anim:a anims=3 default=a city=Pune bright=255 flip=0 loops=2 touch=0 best_flappy=0 best_dino=0 heap=100000 up=5 sleep=45 asleep=0 autoupdate=' + (state.autoupdate ? 1 : 0) + ' part=app0 ota=valid');
+      case 'STATUS': return notify('STATUS v=0.4.0 wifi=1 ssid=Mock Net ip=1.2.3.4 rssi=-50 mode=anim:a anims=3 default=a city=Pune bright=255 flip=0 loops=2 touch=0 best_flappy=0 best_dino=0 games=2 heap=100000 up=5 sleep=45 asleep=0 autoupdate=' + (state.autoupdate ? 1 : 0) + ' part=app0 ota=valid');
       case 'LIST': return notify('LIST a,b,' + Object.keys(state.files).join(','));
       case 'FILES': return notify(filesLine());
+      case 'GAMES': return notify('GAMES flappy:Flappy:board,dino:Dino run:board,stack:Stack:cloud,heli:Heli Cave:cloud');
+      case 'GAME': state.games = (state.games || []).concat(arg); return notify('OK game ' + arg);
       case 'WEATHER': return notify('WEATHER temp=31.2 feels=33.0 code=0 hum=40 wind=9.4 hi=35.1 lo=24.0 day=1 city=Pune');
       case 'PLAY': state.played.push(arg); return notify('OK play ' + arg);
       case 'DELETE': if (state.files[arg]) { delete state.files[arg]; return notify('OK deleted ' + arg); } return notify('ERR no such file');

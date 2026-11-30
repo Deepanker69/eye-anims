@@ -59,6 +59,11 @@ DRIVER = r"""
     ok('correct PIN unlocks', await waitFor(() => M.authed));
     ok('status shows up after unlock', await waitFor(() => $('sCity').textContent === 'Pune'));
     ok('weather tile filled', await waitFor(() => $('wxTemp').textContent.includes('31')));
+    ok('cloud games listed with the Wi-Fi mark', await waitFor(() => document.querySelectorAll('.cloudgame').length === 2), document.querySelectorAll('.cloudgame').length);
+    ok('cloud game button shows title + wifi mark', [...document.querySelectorAll('.cloudgame')].some(b => b.textContent.includes('Heli Cave') && b.textContent.includes('📶')));
+    [...document.querySelectorAll('.cloudgame')].find(b => b.textContent.includes('Stack')).click();
+    ok('tapping a cloud game sends GAME <id>', await waitFor(() => (M.games || []).includes('stack')), JSON.stringify(M.games));
+    ok('built-in game buttons still work', ($('btnFlappy').click(), await waitFor(() => M.commands.includes('GAME flappy'))));
     ok('storage bar + empty list shown', await waitFor(() => $('upStorageText').textContent.includes('used of')));
 
     // pick a GIF the way a user would (file input)

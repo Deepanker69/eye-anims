@@ -261,13 +261,14 @@
 
   <section class="card c-game">
     <h2><span class="ico">🎮</span>Games</h2>
-    <div class="row">
+    <div class="row" id="games">
       <button id="btnFlappy" disabled>🐦 Flappy</button>
       <button id="btnDino" disabled>🦖 Dino run</button>
-      <button id="btnExit" class="danger" disabled>🛑 Exit game</button>
     </div>
+    <div class="row"><button id="btnExit" class="danger" disabled>🛑 Exit game</button></div>
     <button class="pad" id="pad" disabled>👆 TAP!</button>
-    <div class="sub" style="margin-top:8px">Tap here or touch the sensor on the device. Hold the sensor to start/quit a game.</div>
+    <div class="sub" style="margin-top:8px">Tap here or touch the sensor on the device. Hold the sensor 2 s to quit a game.
+      Games marked 📶 live in the cloud: the robot downloads them over its Wi-Fi when you play and forgets them afterwards, so they take no space on it.</div>
     <div class="grid"><span>Best Flappy</span><span id="sBestF">-</span><span>Best Dino</span><span id="sBestD">-</span></div>
   </section>
 
@@ -307,7 +308,7 @@
   const $ = id => document.getElementById(id);
   const P = window.EyeProto;
 
-  let dragging = false, settingTimer = null, wxAsked = false;
+  let dragging = false, settingTimer = null, wxAsked = false; let gamesSeen = null;
   let up = null;
   const bus = new EventTarget();
   let device = null, rx = null, tx = null, buf = '', chain = Promise.resolve(), poll = null, current = '';
@@ -369,10 +370,11 @@
     $('btnDisconnect').disabled = !on;
     for (const id of ['btnWifi','btnForget','btnUnlock','btnClock','btnWx','btnWxRefresh','city','btnCity','btnEyes','btnDefault','bright','loops','flip','sleepSel','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
+    document.querySelectorAll('.cloudgame').forEach(b => { b.disabled = !on; });
     if (!on) {
       $('fwline').textContent = 'Not connected';
       for (const id of ['sCity','sDefault','sWifi','sSsid','sIp','sRssi','sMode','sTouch','sUp','sBestF','sBestD']) $(id).textContent = '-';
-      clearInterval(poll); poll = null; wxAsked = false;
+      clearInterval(poll); poll = null; wxAsked = false; gamesSeen = null;
     }
   }
 
@@ -403,6 +405,7 @@
     if (m.type !== 'status') log(line, m.type === 'err' ? 'err' : '');
     if (m.type === 'status') showStatus(m.data);
     else if (m.type === 'list') showList(m.names);
+    else if (m.type === 'games') showGames(m.games);
     else if (m.type === 'ok' && m.text === 'auth') onAuthed();
     else if (m.type === 'ok' && m.text.startsWith('loc ')) { toast('Location saved'); send('WEATHER', true); send('STATUS', true); }
     else if (m.type === 'weather') showWeather(m.data);
@@ -473,6 +476,8 @@
     $('sUp').textContent = fmtUp(d.up || 0);
     $('sBestF').textContent = d.best_flappy || '0';
     $('sBestD').textContent = d.best_dino || '0';
+    // firmware >= 0.7.0 reports games=<n cloud games>; ask for the list when that number changes (older firmware has no GAMES)
+    if (d.games !== undefined && d.games !== gamesSeen) { gamesSeen = d.games; send('GAMES', true); }
     document.querySelectorAll('#anims button').forEach(b =>
       b.classList.toggle('playing', current === 'anim:' + b.dataset.name));
   }
@@ -485,6 +490,21 @@
       b.textContent = '▶ ' + n; b.dataset.name = n; b.style.setProperty('--i', box.childNodes.length);
       b.classList.toggle('playing', current === 'anim:' + n);
       b.onclick = () => send('PLAY ' + n);
+      box.appendChild(b);
+    }
+  }
+
+  // built-in games are buttons in the HTML; cloud games are added from the robot's GAMES list
+  function showGames(games) {
+    const box = $('games');
+    box.querySelectorAll('.cloudgame').forEach(b => b.remove());
+    for (const g of games.filter(g => g.cloud)) {
+      const b = document.createElement('button');
+      b.className = 'cloudgame';
+      b.textContent = '🕹️ ' + g.title + ' 📶';
+      b.title = 'Downloads over the robot’s Wi-Fi when you play';
+      b.disabled = !rx;
+      b.onclick = () => send('GAME ' + g.id);
       box.appendChild(b);
     }
   }

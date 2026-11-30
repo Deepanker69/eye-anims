@@ -22,6 +22,9 @@
     switch (head) {
       case 'STATUS': return { type: 'status', data: P.parseKeyVals(rest) };
       case 'LIST': return { type: 'list', names: rest.split(',').map(x => x.trim()).filter(Boolean) };
+      // GAMES id:Title:board|cloud,...  (cloud games download when played and need the robot's Wi-Fi)
+      case 'GAMES': return { type: 'games', games: rest.split(',').map(x => x.split(':')).filter(a => a.length === 3 && a[0])
+        .map(([id, title, where]) => ({ id, title, cloud: where === 'cloud' })) };
       case 'UPDATE': return { type: 'update', data: P.parseKeyVals(rest) };
       case 'ACK': return { type: 'ack', n: parseInt(rest, 10) || 0 };
       case 'FILES': return { type: 'files', data: P.parseKeyVals(rest) };

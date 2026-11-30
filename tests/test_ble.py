@@ -286,13 +286,19 @@ async def main():
             await asyncio.sleep(5.0)
             d = kv(await link.ask("STATUS", "STATUS") or "")
             check("cycling all animations after menu pick", d.get("mode", "").startswith("anim:"), d.get("mode"))
-            # menu: pick Dino (3 taps then hold), then 2s-hold style exit is device-side; use EXIT
+            # menu: Games is item 4; in the games list Dino is item 1 (Flappy, Dino, cloud games..., Back)
             await link.send("MENU")
             await asyncio.sleep(0.8)
-            for _ in range(5):
+            for _ in range(4):
                 await link.send("TAP")
                 await asyncio.sleep(0.3)
-            check("menu pick Dino", await link.ask("HOLD", "EVT menu_pick=5"))
+            check("menu pick Games", await link.ask("HOLD", "EVT menu_pick=4"))
+            await asyncio.sleep(0.8)
+            d = kv(await link.ask("STATUS", "STATUS") or "")
+            check("games list open", d.get("mode") == "menu:games", d.get("mode"))
+            await link.send("TAP")
+            await asyncio.sleep(0.3)
+            check("games list pick Dino", await link.ask("HOLD", "EVT menu_pick=1"))
             await asyncio.sleep(1.5)
             d = kv(await link.ask("STATUS", "STATUS") or "")
             check("Dino started from the menu", d.get("mode") == "game:dino", d.get("mode"))

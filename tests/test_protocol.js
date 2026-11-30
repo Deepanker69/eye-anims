@@ -30,6 +30,14 @@ t('parseLine EVT/OK/ERR/PONG/other', () => {
   assert.strictEqual(P.parseLine('hello').type, 'info');
   assert.strictEqual(P.parseLine('   '), null);
 });
+t('parseLine GAMES (built-in + cloud)', () => {
+  const m = P.parseLine('GAMES flappy:Flappy:board,dino:Dino run:board,heli:Heli Cave:cloud');
+  assert.strictEqual(m.type, 'games');
+  assert.deepStrictEqual(m.games.map(g => g.id), ['flappy', 'dino', 'heli']);
+  assert.deepStrictEqual(m.games.map(g => g.cloud), [false, false, true]);
+  assert.strictEqual(m.games[2].title, 'Heli Cave');
+  assert.deepStrictEqual(P.parseLine('GAMES ').games, []);
+});
 t('splitLines handles partial and CRLF', () => {
   let r = P.splitLines('AB\nCD\r\nE');
   assert.deepStrictEqual(r.lines, ['AB', 'CD']); assert.strictEqual(r.rest, 'E');

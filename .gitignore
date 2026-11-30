@@ -3,3 +3,6 @@ firmware/eye_cloud/secrets.h
 tools/keys/
 
 tools/*.png
+
+__pycache__/
+tests/_diff_*.png

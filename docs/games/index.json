@@ -1,0 +1,32 @@
+{
+ "v": 1,
+ "games": [
+  {
+   "id": "stack",
+   "title": "Stack",
+   "file": "stack.eyg",
+   "size": 730,
+   "sha256": "2533b4a6321b1fc4473eb0ec4ceb0fb287fe783031b980b534f13767ddc0b759",
+   "format": 1,
+   "fw": "0.7.0"
+  },
+  {
+   "id": "heli",
+   "title": "Heli Cave",
+   "file": "heli.eyg",
+   "size": 765,
+   "sha256": "d11fe227a2235cb72f34987e2193a077ccad2a870d4368bcff4a7880455b128e",
+   "format": 1,
+   "fw": "0.7.0"
+  },
+  {
+   "id": "snake",
+   "title": "Snake",
+   "file": "snake.eyg",
+   "size": 951,
+   "sha256": "db49839f604dec85930b04815ec09a117ff43a711bb5364b61e797f57ba37517",
+   "format": 1,
+   "fw": "0.7.0"
+  }
+ ]
+}
