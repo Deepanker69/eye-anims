@@ -146,6 +146,7 @@ def main():
         check("best score is remembered between plays", any("best=" in l and int(l.split("best=")[1]) >= 0 for l in best))
     finally:
         d.cmd(f"SET sleep {old_sleep}", "OK sleep")
+        d.cmd(f"SET autoupdate {s.get('autoupdate', '1')}", "OK autoupdate")
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
 

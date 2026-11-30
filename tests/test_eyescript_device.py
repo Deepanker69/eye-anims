@@ -173,6 +173,7 @@ def main():
     ver = st.split("v=")[1].split()[0]
     check("firmware >= 0.7.0", es_ver(ver) >= (0, 7, 0), ver)
     flip = st.split("flip=")[1].split()[0]
+    autoupd = st.split("autoupdate=")[1].split()[0] if "autoupdate=" in st else "1"
     dev.cmd("SET flip 0", "OK flip")
     dev.cmd("SET autoupdate 0", "OK autoupdate")
     try:
@@ -240,6 +241,7 @@ def main():
             check("full budget (200k) fits in 1/5 s", es.BUDGET / rate < 0.2, es.BUDGET / rate)
     finally:
         dev.cmd(f"SET flip {flip}", "OK flip")
+        dev.cmd(f"SET autoupdate {autoupd}", "OK autoupdate")
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
 
