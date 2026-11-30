@@ -2,8 +2,10 @@
 End-to-end test over real Bluetooth LE against the flashed board.
 Uses the same service, chunking and commands as the phone app.
 
-  python tests/test_ble.py            # full run (needs Wi-Fi creds in firmware/eye_cloud/secrets.h)
-  python tests/test_ble.py --no-wifi  # skip the Wi-Fi/animation part
+  python tests/test_ble.py --port COM9   # full run; the test phone is allowed over the USB cable first
+  python tests/test_ble.py               # without the cable: touch the robot when it says "New phone!"
+  python tests/test_ble.py --no-wifi     # skip the Wi-Fi/animation part
+Wi-Fi for the test comes from tests/test_settings.json (see local_settings.py).
 """
 import asyncio
 import re
@@ -16,7 +18,8 @@ from bleak import BleakClient, BleakScanner
 SVC = "7e5a0001-eb0b-4a6e-9c1e-3d1f5c0e1a01"
 RX = "7e5a0002-eb0b-4a6e-9c1e-3d1f5c0e1a01"
 TX = "7e5a0003-eb0b-4a6e-9c1e-3d1f5c0e1a01"
-SECRETS = Path(__file__).resolve().parent.parent / "firmware" / "eye_cloud" / "secrets.h"
+TOKEN = "b1e7e57b1e7e57b1e7e57b1e7e57b1e7"   # this test's "phone"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 passed, failed = 0, 0
 
@@ -73,10 +76,13 @@ def kv(line):
 
 async def main():
     no_wifi = "--no-wifi" in sys.argv
-    pin = sys.argv[sys.argv.index("--pin") + 1] if "--pin" in sys.argv else None
-    if not pin:
-        print("usage: --pin <device pin>  (read it with the serial command PIN)")
-        sys.exit(2)
+    port = sys.argv[sys.argv.index("--port") + 1] if "--port" in sys.argv else None
+    if port:   # allow the test token over the trusted cable: simulated Bluetooth HELLO + a TAP
+        import serial
+        s = serial.Serial(port, 115200, timeout=0.3)
+        for c in ("BLESIM BYE", "BLESIM HELLO " + TOKEN, "TAP", "BLESIM BYE"):
+            s.write((c + "\n").encode()); time.sleep(1.0)
+        s.close()
     print("Scanning for EyeBot...")
     seen = {}
 
@@ -101,21 +107,21 @@ async def main():
         check("device name (GAP) starts with EyeBot", gap_name.startswith("EyeBot"), gap_name)
         check("PING -> PONG (allowed while locked)", await link.ask("PING", "PONG"))
 
-        # ---- PIN lock ----
-        await link.send("LOCK")  # start from a known locked state even if Windows reused the old link
-        await asyncio.sleep(0.8)
-        check("locked: STATUS refused before AUTH", await link.ask("STATUS", "ERR locked"))
-        check("locked: WIFI refused before AUTH", await link.ask("WIFI x|y", "ERR locked"))
-        check("locked: GAME refused before AUTH", await link.ask("GAME flappy", "ERR locked"))
-        check("wrong PIN rejected", await link.ask("AUTH 000000" if pin != "000000" else "AUTH 111111", "ERR bad pin"))
-        check("correct PIN accepted", await link.ask("AUTH " + pin, "OK auth"))
-        check("PIN cannot be read over Bluetooth", await link.ask("PIN", "ERR"))
-        check("bad new PIN rejected", await link.ask("PIN abc", "ERR pin must"))
+        # ---- touch to pair ----
+        check("locked: STATUS refused before HELLO", await link.ask("STATUS", "ERR locked"))
+        check("locked: WIFI refused before HELLO", await link.ask("WIFI x|y", "ERR locked"))
+        check("locked: GAME refused before HELLO", await link.ask("GAME flappy", "ERR locked"))
+        check("serial-only test hook refused over Bluetooth", await link.ask("BLESIM PING", "ERR"))
+        r = await link.ask("HELLO " + TOKEN, "OK auth", 3)
+        if not r:
+            print("   >>> touch the robot now to allow this test phone")
+            r = await link.wait("OK auth", 35)
+        check("test phone allowed (HELLO)", bool(r))
 
         st = await link.ask("STATUS", "STATUS")
         check("STATUS reply", st is not None)
         d = kv(st or "")
-        check("firmware version reported", d.get("v") == "0.2.0", d.get("v"))
+        check("firmware 0.9 or newer", tuple(int(x) for x in d.get("v", "0.0.0").split(".")) >= (0, 9, 0), d.get("v"))
         check("touch sensor pin reads idle (0)", d.get("touch") == "0", d.get("touch"))
         print("   initial mode:", d.get("mode"), "wifi:", d.get("wifi"))
 
@@ -128,15 +134,13 @@ async def main():
         check("SET brightness 80", await link.ask("SET brightness 80", "OK brightness 80"))
         check("SET brightness clamps to 255", await link.ask("SET brightness 999", "OK brightness 255"))
         check("SET flip 1", await link.ask("SET flip 1", "OK flip 1"))
-        check("SET loops 3", await link.ask("SET loops 3", "OK loops 3"))
-        check("SET loops clamps to 10", await link.ask("SET loops 99", "OK loops 10"))
+        check("SET nightfrom clamps to 23", await link.ask("SET nightfrom 99", "OK nightfrom 23"))
         check("SET unknown key -> ERR", await link.ask("SET volume 5", "ERR"))
         check("SET without value -> ERR", await link.ask("SET flip", "ERR"))
         await link.send("SET brightness 120")
         d = kv(await link.ask("STATUS", "STATUS") or "")
-        check("STATUS reflects settings", d.get("bright") == "120" and d.get("flip") == "1" and d.get("loops") == "10", str(d))
+        check("STATUS reflects settings", d.get("bright") == "120" and d.get("flip") == "1" and d.get("nightfrom") == "23", str(d))
         await link.send("SET flip 0")
-        await link.send("SET loops 2")
         await link.send("SET brightness 255")
 
         # ---- Flappy ----
@@ -173,9 +177,8 @@ async def main():
         await asyncio.sleep(1.0)
 
         if not no_wifi:
-            text = SECRETS.read_text()
-            ssid = re.search(r'WIFI_SSID\s+"(.*)"', text).group(1)
-            pw = re.search(r'WIFI_PASS\s+"(.*)"', text).group(1)
+            from local_settings import wifi_creds
+            ssid, pw = wifi_creds()
             since = len(link.lines)
             await link.send(f"WIFI {ssid}|{pw}")
             ok = await link.wait("EVT wifi=ok", 40, since)
@@ -188,11 +191,11 @@ async def main():
             lst = await link.ask("LIST", "LIST")
             names = (lst or "")[5:].split(",")
             check("LIST returns animations", len(names) >= 1 and names[0] != "", lst)
-            if "test96" in names:
-                check("PLAY test96 accepted", await link.ask("PLAY test96", "OK play"))
+            if "happy" in names:
+                check("PLAY happy accepted", await link.ask("PLAY happy", "OK play"))
                 await asyncio.sleep(3.0)
                 d = kv(await link.ask("STATUS", "STATUS") or "")
-                check("now playing test96", d.get("mode") == "anim:test96", d.get("mode"))
+                check("now playing happy", d.get("mode") == "anim:happy", d.get("mode"))
             check("PLAY unknown -> ERR", await link.ask("PLAY nothing_here", "ERR"))
             # ---- clock + weather widgets ----
             check("LOC bad format -> ERR", await link.ask("LOC abc", "ERR"))
@@ -257,42 +260,27 @@ async def main():
             check("after a game: eyes, not the widget", d.get("mode", "").startswith("anim:"), d.get("mode"))
             await link.send("SHOW clock")
             await asyncio.sleep(2.0)
-            check("PLAY leaves the widget", await link.ask("PLAY test96", "OK play"))
+            check("PLAY leaves the widget", await link.ask("PLAY love", "OK play"))
             await asyncio.sleep(3.0)
             d = kv(await link.ask("STATUS", "STATUS") or "")
-            check("animation plays after widget", d.get("mode") == "anim:test96", d.get("mode"))
+            check("animation plays after widget", d.get("mode") == "anim:love", d.get("mode"))
+            await asyncio.sleep(12.0)
+            d = kv(await link.ask("STATUS", "STATUS") or "")
+            check("then the eyes come back by themselves", d.get("mode") == "anim:eyes", d.get("mode"))
 
-            # ---- default eyes + menu ----
-            d = kv(await link.ask("STATUS", "STATUS") or "")
-            check("STATUS reports a default animation", d.get("default", "-") != "-", d.get("default"))
-            check("DEFAULT test28 accepted", await link.ask("DEFAULT test28", "OK default test28"))
-            check("DEFAULT unknown -> ERR", await link.ask("DEFAULT nothing_here", "ERR"))
             check("EYES accepted", await link.ask("EYES", "OK eyes"))
-            await asyncio.sleep(4.0)
+            await asyncio.sleep(2.0)
+            await link.send("TAP")   # a tap goes to the face (it gets happy), the eyes stay
+            await asyncio.sleep(2.0)
             d = kv(await link.ask("STATUS", "STATUS") or "")
-            check("EYES loops the default (test28)", d.get("mode") == "anim:test28" and d.get("default") == "test28", str(d.get("mode")))
-            # tap in eyes mode must NOT change the animation
-            await link.send("TAP")
-            await asyncio.sleep(3.0)
-            d = kv(await link.ask("STATUS", "STATUS") or "")
-            check("tap does not switch away from the eyes", d.get("mode") == "anim:test28", d.get("mode"))
-            # menu: open, move, pick "All animations"
-            check("MENU opens", await link.ask("MENU", "OK menu"))
-            await asyncio.sleep(1.0)
-            d = kv(await link.ask("STATUS", "STATUS") or "")
-            check("mode is menu", d.get("mode") == "menu", d.get("mode"))
-            check("tap moves menu cursor", await link.ask("TAP", "EVT menu=1"))
-            check("hold picks 'All animations'", await link.ask("HOLD", "EVT menu_pick=1"))
-            await asyncio.sleep(5.0)
-            d = kv(await link.ask("STATUS", "STATUS") or "")
-            check("cycling all animations after menu pick", d.get("mode", "").startswith("anim:"), d.get("mode"))
-            # menu: Games is item 4; in the games list Dino is item 1 (Flappy, Dino, cloud games..., Back)
+            check("tap keeps the eyes", d.get("mode") == "anim:eyes", d.get("mode"))
+            # menu: Eyes, Clock & Weather, Games, Info. In the games list Dino is item 1 (Flappy, Dino, cloud..., Back)
             await link.send("MENU")
             await asyncio.sleep(0.8)
-            for _ in range(4):
+            for _ in range(2):
                 await link.send("TAP")
                 await asyncio.sleep(0.3)
-            check("menu pick Games", await link.ask("HOLD", "EVT menu_pick=4"))
+            check("menu pick Games", await link.ask("HOLD", "EVT menu_pick=2"))
             await asyncio.sleep(0.8)
             d = kv(await link.ask("STATUS", "STATUS") or "")
             check("games list open", d.get("mode") == "menu:games", d.get("mode"))
@@ -310,14 +298,13 @@ async def main():
             await link.send("EXIT")
             await asyncio.sleep(3.0)
             d = kv(await link.ask("STATUS", "STATUS") or "")
-            check("after a game the default eyes come back", d.get("mode") == "anim:test28", d.get("mode"))
+            check("after a game the eyes come back", d.get("mode") == "anim:eyes", d.get("mode"))
             # menu times out by itself
             await link.send("MENU")
             await asyncio.sleep(10.0)
             d = kv(await link.ask("STATUS", "STATUS") or "")
             check("menu closes itself after ~8s", d.get("mode") != "menu", d.get("mode"))
-            check("NEXT accepted", await link.ask("NEXT", "OK next"))
-            check("AUTO accepted", await link.ask("AUTO", "OK auto"))
+            check("removed command NEXT refused", await link.ask("NEXT", "ERR"))
             # a game while online, then back to animations
             await link.send("GAME dino")
             await asyncio.sleep(1.0)
@@ -329,21 +316,6 @@ async def main():
 
         await client.stop_notify(TX)
 
-    # ---- brute-force lockout ----
-    await asyncio.sleep(1)
-    async with BleakClient(dev) as cb:
-        lb = Link(cb)
-        await cb.start_notify(TX, lb.on_data)
-        await asyncio.sleep(0.5)
-        bad = "00000" + ("1" if pin != "000001" else "2")
-        for _ in range(5):
-            await lb.ask("AUTH " + bad, "ERR bad pin")
-        check("5 wrong PINs trigger a lockout", bool(await lb.ask("AUTH " + pin, "ERR too many")))
-        print("   (waiting 31 s for the lockout to end)")
-        await asyncio.sleep(31)
-        check("lockout ends and the right PIN works again", bool(await lb.ask("AUTH " + pin, "OK auth")))
-        await cb.stop_notify(TX)
-
     # ---- reconnect ----
     await asyncio.sleep(2)
     async with BleakClient(dev) as client2:
@@ -351,12 +323,7 @@ async def main():
         await client2.start_notify(TX, link2.on_data)
         await asyncio.sleep(0.5)
         check("reconnect works (PING -> PONG)", await link2.ask("PING", "PONG"))
-        # Windows can keep the radio link (and the unlock) alive across sessions, so lock explicitly.
-        await link2.ask("AUTH " + pin, "OK auth")
-        check("LOCK re-locks the session", await link2.ask("LOCK", "OK locked"))
-        check("after LOCK: STATUS refused", await link2.ask("STATUS", "ERR locked"))
-        check("after LOCK: GAME refused", await link2.ask("GAME dino", "ERR locked"))
-        check("reconnect: AUTH works", await link2.ask("AUTH " + pin, "OK auth"))
+        check("reconnect: known phone allowed with no touch", await link2.ask("HELLO " + TOKEN, "OK auth", 4))
         d = kv(await link2.ask("STATUS", "STATUS") or "")
         check("reconnect: still same uptime clock (no reboot)", int(d.get("up", 0)) > 20, d.get("up"))
 

@@ -24,7 +24,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 ROOT = Path(__file__).resolve().parent.parent
 KEY = ROOT / "tools" / "keys" / "ota_private.pem"
 DOCS = ROOT / "docs"
-SLOT_BYTES = 0x180000  # size of each app slot in firmware/eye_hub/partitions.csv
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fw_size_check import slot_bytes, OLD_SLOT  # noqa: E402  (slot size read from firmware/eye_hub/partitions.csv)
 
 
 def main():
@@ -32,7 +33,7 @@ def main():
     ap.add_argument("bin")
     ap.add_argument("version")
     ap.add_argument("--manifest", default="firmware/manifest.json", help="path under docs/ (default firmware/manifest.json)")
-    ap.add_argument("--keep", type=int, default=3, help="old .bin files to keep next to the new one")
+    ap.add_argument("--keep", type=int, default=1, help="old .bin files to keep next to the new one")
     ap.add_argument("--force", action="store_true", help="skip the config.h version warning (used for test builds)")
     a = ap.parse_args()
 
@@ -41,8 +42,10 @@ def main():
     data = Path(a.bin).read_bytes()
     if data[:1] != b"\xe9":
         sys.exit("this does not look like an ESP32 application image (first byte should be 0xE9). Use the plain .bin, not .merged.bin")
-    if len(data) > SLOT_BYTES:
-        sys.exit(f"image is {len(data)} bytes but the update slot holds {SLOT_BYTES}")
+    if len(data) > slot_bytes():
+        sys.exit(f"image is {len(data)} bytes but the update slot holds {slot_bytes()}")
+    if len(data) > OLD_SLOT:
+        print(f"warning: {len(data)} bytes no longer fits robots on the old 1.5 MB layout (they refuse it safely)", file=sys.stderr)
     if f'"{a.version}"' not in (ROOT / "firmware" / "eye_hub" / "config.h").read_text() and not a.force:
         print(f"warning: config.h FW_VERSION is not {a.version}; the board would think it is a different version", file=sys.stderr)
 

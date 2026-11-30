@@ -72,15 +72,15 @@ void icon(int id, int cx, int cy) {
       eyePair(cx, cy, 12, 17, 6, look, 0, blink);
       break;
     }
-    case IC_ANIMS:
-      display.drawRoundRect(cx - 15, cy - 11, 30, 22, 3, W_);
-      for (int i = 0; i < 5; i++) {
-        int x = cx - 13 + i * 6 - (int)((t / 120) % 6);   // film strip rolls
-        if (x > cx - 15 && x < cx + 12) { display.fillRect(x, cy - 9, 3, 2, W_); display.fillRect(x, cy + 7, 3, 2, W_); }
-      }
-      display.fillTriangle(cx - 4, cy - 5, cx - 4, cy + 5, cx + 6, cy, W_);
-      break;
     case IC_CLOCK: {
+      int sx = cx + 12, sy = cy - 9;                 // a little sun peeks out behind the clock
+      float spin = (t / 80 % 360) * PI / 180;
+      for (int a = 0; a < 8; a++) {
+        float ang = a * PI / 4 + spin;
+        display.drawLine(sx + cosf(ang) * 6, sy + sinf(ang) * 6, sx + cosf(ang) * 8, sy + sinf(ang) * 8, W_);
+      }
+      display.fillCircle(sx, sy, 4, W_);
+      display.fillCircle(cx, cy, 13, B_);
       display.drawCircle(cx, cy, 12, W_);
       for (int k = 0; k < 12; k += 3) {
         float a = k * PI / 6;
@@ -93,25 +93,6 @@ void icon(int id, int cx, int cy) {
       display.drawLine(cx, cy, cx + (int)(8 * sinf(mA)), cy - (int)(8 * cosf(mA)), W_);
       display.drawLine(cx, cy, cx + (int)(5 * sinf(hA)), cy - (int)(5 * cosf(hA)), W_);
       display.fillCircle(cx, cy, 1, W_);
-      break;
-    }
-    case IC_WEATHER: {
-      int sx = cx - 6, sy = cy - 5;
-      display.fillCircle(sx, sy, 5, W_);
-      float spin = (t / 60 % 360) * PI / 180;
-      for (int a = 0; a < 8; a++) {
-        float ang = a * PI / 4 + spin;
-        display.drawLine(sx + cosf(ang) * 7, sy + sinf(ang) * 7, sx + cosf(ang) * 9, sy + sinf(ang) * 9, W_);
-      }
-      int x = cx - 4, y = cy + 1;
-      for (int pass = 0; pass < 2; pass++) {       // black outline first, then the white cloud
-        uint16_t c = pass ? W_ : B_;
-        int g = pass ? 0 : 2;
-        display.fillCircle(x + 4, y + 5, 4 + g, c);
-        display.fillCircle(x + 11, y + 2, 6 + g, c);
-        display.fillCircle(x + 18, y + 6, 4 + g, c);
-        display.fillRect(x + 4, y + 5 - g, 15, 5 + 2 * g, c);
-      }
       break;
     }
     case IC_GAMES: {
@@ -238,21 +219,20 @@ void connectingFrame(const String &ssid) {
   display.display();
 }
 
-// Eyes open up from a line, look around, blink, then show name + PIN.
-void bootAnimation(const char *version, const char *pinLine) {
+// Eyes open up from a line, look around and blink under the name.
+void bootAnimation(const char *version) {
   for (int step = 0; step <= 10; step++) {           // open
     display.clearDisplay();
     eyePair(64, 18, 22, 2 + step * 2, 14, 0, 0, false);
     display.display();
     delay(25);
   }
-  for (int i = 0; i < 26; i++) {
+  for (int i = 0; i < 18; i++) {
     uint32_t t0 = millis();
     display.clearDisplay();
-    int look = i < 8 ? -6 * i / 8 : (i < 16 ? -6 + 12 * (i - 8) / 8 : 6 - 6 * (i - 16) / 10);
-    eyePair(64, 18, 22, 22, 14, look, 0, i == 20 || i == 21);
-    textCentered("EyeBot", 34, 2, W_);
-    textCentered(pinLine, 54, 1, W_);
+    int look = i < 6 ? -6 * i / 6 : (i < 12 ? -6 + 12 * (i - 6) / 6 : 6 - 6 * (i - 12) / 6);
+    eyePair(64, 20, 22, 22, 14, look, 0, i == 14 || i == 15);
+    textCentered("EyeBot", 40, 2, W_);
     display.setTextSize(1);
     display.setCursor(SCREEN_W - 6 * strlen(version), 0);
     display.print(version);
@@ -303,7 +283,7 @@ void drawGameOver(const char *title, uint32_t score, uint32_t best, bool isNewBe
   display.display();
 }
 
-void infoScreen(const char *version, const char *ble, const char *pin, const char *ip) {
+void infoScreen(const char *version, const char *ble, int phones, const char *ip) {
   display.clearDisplay();
   headerBar("INFO", -1, 0);
   icon(IC_EYES, 18, 30);
@@ -311,12 +291,12 @@ void infoScreen(const char *version, const char *ble, const char *pin, const cha
   display.setTextColor(W_);
   display.setCursor(38, 15); display.print("v"); display.print(version);
   display.setCursor(38, 26); display.print(ble);
-  display.setCursor(38, 37); display.print("PIN "); display.print(pin);
+  display.setCursor(38, 37); display.print(phones); display.print(phones == 1 ? " phone" : " phones");
   display.setCursor(38, 48); display.print(ip);
   display.display();
 }
 
-void setupScreen(const char *ble, const char *pin, bool authed) {
+void setupScreen(const char *ble, bool authed) {
   uint32_t t = millis();
   display.clearDisplay();
   headerBar("HELLO!", -1, 0);
@@ -329,9 +309,25 @@ void setupScreen(const char *ble, const char *pin, bool authed) {
     display.setCursor(44, 42); display.print("WiFi in the app");
   } else {
     display.setCursor(44, 16); display.print("Open the");
-    display.setCursor(44, 26); display.print("EyeBot app");
-    display.setCursor(44, 40); display.print(ble);
-    display.setCursor(44, 51); display.print("PIN "); display.print(pin);
+    display.setCursor(44, 26); display.print("EyeBot app,");
+    display.setCursor(44, 36); display.print("connect to");
+    display.setCursor(44, 48); display.print(ble);
   }
+  display.display();
+}
+
+// A new phone wants to connect: curious eyes, both choices always visible, a bar shows the time left.
+void pairScreen(uint32_t elapsed, uint32_t total) {
+  uint32_t t = millis();
+  display.clearDisplay();
+  int bob = ((t / 300) % 2) ? 1 : 0;
+  eyePair(64, 12 + bob, 14, 18, 12, ((t / 600) % 2) ? 4 : -4, 0, (t % 2100) < 120);
+  textCentered("New phone?", 25, 1, W_);
+  display.fillRoundRect(16, 35, 96, 11, 3, W_);                  // the main choice, inverted so it stands out
+  textCentered("TAP ME = allow", 37, 1, B_);
+  textCentered("hold = no", 47, 1, W_);
+  int w = (int)((SCREEN_W - 8) * (total - min(elapsed, total)) / total);
+  display.drawRoundRect(3, 57, SCREEN_W - 6, 7, 3, W_);
+  if (w > 0) display.fillRoundRect(4, 58, w, 5, 2, W_);
   display.display();
 }

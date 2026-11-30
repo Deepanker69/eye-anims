@@ -5,12 +5,10 @@
 #define B_ SSD1306_BLACK
 
 #define IC_EYES 0
-#define IC_ANIMS 1
-#define IC_CLOCK 2
-#define IC_WEATHER 3
-#define IC_GAMES 4
-#define IC_INFO 5
-#define IC_FLAPPY 6
-#define IC_DINO 7
-#define IC_CLOUDGAME 8
-#define IC_BACK 9
+#define IC_CLOCK 1          // clock with a little sun: "Clock & Weather"
+#define IC_GAMES 2
+#define IC_INFO 3
+#define IC_FLAPPY 4
+#define IC_DINO 5
+#define IC_CLOUDGAME 6
+#define IC_BACK 7

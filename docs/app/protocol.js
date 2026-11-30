@@ -26,8 +26,6 @@
       case 'GAMES': return { type: 'games', games: rest.split(',').map(x => x.split(':')).filter(a => a.length === 3 && a[0])
         .map(([id, title, where]) => ({ id, title, cloud: where === 'cloud' })) };
       case 'UPDATE': return { type: 'update', data: P.parseKeyVals(rest) };
-      case 'ACK': return { type: 'ack', n: parseInt(rest, 10) || 0 };
-      case 'FILES': return { type: 'files', data: P.parseKeyVals(rest) };
       case 'WEATHER': return { type: 'weather', data: P.parseKeyVals(rest) };
       case 'TIME': return { type: 'time', data: P.parseKeyVals(rest), text: rest };
       case 'EVT': return { type: 'event', data: P.parseKeyVals(rest), raw: rest };

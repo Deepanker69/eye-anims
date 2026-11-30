@@ -1,10 +1,10 @@
 // EyeBot hub - ESP32-C3 Super Mini + 128x64 SSD1306 OLED + TTP223 touch sensor.
 //
-//  * Bluetooth LE: the phone app sets up Wi-Fi and sends commands (see handleCommand).
-//  * Wi-Fi: downloads animations from GitHub Pages (BASE_URL) and plays them.
-//  * Touch (TTP223): tap = next animation, hold = start a game, in games tap = jump/flap,
-//    hold = exit.
-//  * Games run on the device (Flappy, Dino) and also work with no Wi-Fi at all.
+//  * Bluetooth LE: the phone app sets up Wi-Fi and sends commands (see handleCommand). A new phone is allowed
+//    by touching the robot once ("touch to pair"); allowed phones are remembered.
+//  * Wi-Fi: cloud animations and games from GitHub Pages (BASE_URL), weather, signed firmware updates.
+//  * Touch (TTP223): the built-in eyes react to taps, hold = menu, in games tap = jump/flap, long hold = quit.
+//  * Flappy and Dino are built in and work with no Wi-Fi at all.
 //
 // Wiring: OLED SDA->GPIO5 SCL->GPIO6 VCC->3V3 GND->GND ; TTP223 I/O->GPIO4 VCC->3V3 GND->GND
 // Serial (115200) accepts the same text commands as Bluetooth. Type HELP.
@@ -13,7 +13,6 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
-#include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <time.h>
 #include <Update.h>
@@ -41,25 +40,30 @@ Adafruit_SSD1306 display(SCREEN_W, SCREEN_H, &Wire, -1);
 Preferences prefs;
 
 // ---------- state ----------
-String names[MAX_ANIMS];
+String names[MAX_ANIMS];       // cloud animations (from index.txt; cached in NVS so the list survives a restart)
 int nameCount = 0;
-int currentIdx = -1;
-String holdName = "";          // non-empty: keep looping this animation
+bool listsFresh = false;       // lists downloaded since boot / since Wi-Fi changed (else: from the cache)
+String holdName = "";          // non-empty: play this animation a few times, then back to the eyes
 String modeStr = "boot";       // shown in STATUS
 uint8_t prevFrame[FRAME_BYTES];
 uint8_t curFrame[FRAME_BYTES];
+#define PLAY_MIN_LOOPS 3       // an animation played from the app runs at least this many times
+#define PLAY_MIN_MS 8000       // ... and at least this long, then the eyes come back
 
 // requests set by commands / touch, consumed by the main loop
 int reqGame = 0;               // 1 flappy, 2 dino
 String reqAnim = "";
-bool reqNext = false, reqAuto = false, reqWifi = false, reqReload = false, reqExit = false;
+bool reqWifi = false, reqReload = false, reqExit = false;
 bool reqMenu = false, reqEyes = false;
-bool cycleAll = false;         // false = loop the default eye animation, true = cycle all animations
 String playingName = "";
-int loopsPerAnim = 2;          // cycle mode: loops before moving on (setting)
 int brightness = 255;          // 0-255 (setting)
 bool flipScreen = false;       // rotate 180 degrees (setting)
 int lastGame = 2;
+
+// night mode: dim screen and quicker sleep between nightFrom:00 and nightTo:00 (local time)
+#define NIGHT_CONTRAST 1
+bool nightOn = true, nightNow = false;
+int nightFrom = 23, nightTo = 7;
 
 // widgets (clock / weather)
 int widgetMode = 0;            // 0 = none, 1 = clock, 2 = weather
@@ -87,7 +91,6 @@ bool fetchWeather();
 struct CloudGame { String id, title, file, sha; uint32_t size = 0; };
 CloudGame cloudGames[MAX_CLOUD_GAMES];
 int cloudGameCount = 0;
-bool gamesLoaded = false;
 struct GameHost { bool tap = false, down = false; uint32_t t0 = 0, best = 0; } gHost;
 uint8_t *scriptBuf = nullptr;          // serial-only test upload: SCRIPT BEGIN / DATA / RUN
 size_t scriptSize = 0, scriptGot = 0;
@@ -120,45 +123,15 @@ volatile uint32_t lastActivity = 0;
 uint32_t wakeAt = 0;
 void markActivity();
 
-// ---- your own animations: phone -> BLE -> flash (LittleFS) ----
-#define UP_RING 8192                       // bytes buffered between the BLE task and the main loop
-#define UP_MAX_NAME 20
-#define UP_MAX_BYTES 400000
-uint8_t upRing[UP_RING];
-volatile uint32_t upHead = 0, upTail = 0;  // head: written by the BLE task, tail: by the main loop
-volatile bool upActive = false, upAbortReq = false, upOverflow = false;
-String upName;
-uint32_t upSize = 0, upGot = 0, upCrc = 0, upLastAck = 0, upLastData = 0, upExpectCrc = 0;
-File upFile;
-bool upDeferred = false;       // finish the upload once the player has let go of the file
-String delPending = "";        // delete this file once the player has let go of it
-String playingLocalName = "";  // name of the animation the player is reading from flash right now
-
-struct ByteSrc {                       // bytes come from RAM (cloud download) or from a file in flash
+struct ByteSrc {                       // a downloaded animation in RAM
   const uint8_t *mem = nullptr;
   size_t len = 0, pos = 0;
-  File f;
-  bool isFile = false;
-  uint8_t buf[256];
-  size_t bn = 0, bi = 0;
-  int next() {
-    if (!isFile) return pos < len ? mem[pos++] : -1;
-    if (bi >= bn) { bn = f.read(buf, sizeof buf); bi = 0; if (bn == 0) return -1; }
-    return buf[bi++];
-  }
-  void rewind() { if (isFile) { f.seek(8); bn = bi = 0; } else pos = 8; }
+  int next() { return pos < len ? mem[pos++] : -1; }
+  void rewind() { pos = 8; }
 };
 
-uint32_t crc32Update(uint32_t crc, const uint8_t *p, size_t n) {   // standard CRC-32 (same as zlib)
-  crc = ~crc;
-  while (n--) {
-    crc ^= *p++;
-    for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-  }
-  return ~crc;
-}
-bool validAnimName(const String &n) {
-  if (n.length() < 1 || n.length() > UP_MAX_NAME) return false;
+bool validAnimName(const String &n) {   // ids of animations and games: 1-20 letters, digits, - or _
+  if (n.length() < 1 || n.length() > 20) return false;
   for (size_t i = 0; i < n.length(); i++) {
     char ch = n[i];
     if (!(isAlphaNumeric(ch) || ch == '-' || ch == '_')) return false;
@@ -173,13 +146,19 @@ String weatherLine();
 bool tDown = false, holdFired = false, longFired = false, evPress = false, evTap = false, evHold = false, evLong = false;
 uint32_t tDownAt = 0, tLastChange = 0;
 
-// BLE
+// BLE + "touch to pair": after connecting, the app sends HELLO <token> (a random id it keeps). A known token unlocks
+// the link at once; a new one shows "New phone! tap me" and the owner allows it by touching the robot.
+// Only hashes of allowed tokens are stored (NVS "phones", comma separated).
+#define MAX_PHONES 8
+#define PAIR_WAIT_MS 30000
 NimBLECharacteristic *pTx = nullptr;
 volatile bool bleConnected = false;
-volatile bool bleAuthed = false;   // phone must send AUTH <pin> after every connection
-String pinCode = "";
-int badTries = 0;
-uint32_t lockUntil = 0;
+volatile bool bleAuthed = false;   // this Bluetooth link belongs to an allowed phone
+volatile uint32_t bleConnSeq = 0;  // changes on every connect / disconnect: a pairing belongs to one exact link
+uint32_t pairConn = 0;
+String pairToken = "";             // token waiting for a touch
+bool reqPair = false, pairSim = false;
+uint32_t pairLockUntil = 0;        // after a refusal, new requests wait a bit
 QueueHandle_t cmdQueue;
 String bleName;
 
@@ -188,7 +167,7 @@ static bool take(bool &f) { bool r = f; f = false; return r; }
 // ---------- output helpers ----------
 void say(const String &s) {
   Serial.println(s);
-  bool allow = bleAuthed || s.startsWith("ERR") || s == "OK auth" || s == "OK locked" || s == "PONG";
+  bool allow = bleAuthed || s.startsWith("ERR") || s == "OK auth" || s == "PONG" || s.startsWith("EVT pair=");
   if (bleConnected && pTx && allow) {
     String m = s + "\n";
     for (size_t i = 0; i < m.length(); i += 20) {
@@ -241,25 +220,87 @@ bool haveCreds() { return prefs.getString("ssid", "").length() > 0; }
 void applySettings() {
   display.setRotation(flipScreen ? 2 : 0);
   display.ssd1306_command(SSD1306_SETCONTRAST);
-  display.ssd1306_command((uint8_t)brightness);
+  display.ssd1306_command((uint8_t)(nightNow ? min(brightness, NIGHT_CONTRAST) : brightness));
 }
 
 void loadSettings() {
   brightness = prefs.getInt("bright", 255);
   flipScreen = prefs.getBool("flip", false);
-  loopsPerAnim = prefs.getInt("loops", 2);
   autoUpdate = prefs.getBool("autoupd", true);
   sleepAfterSec = prefs.getInt("sleep", 30);
-}
-
-String defaultName() {
-  // the built-in eyes, unless the owner picked an animation with DEFAULT <name>
-  String d = prefs.getString("def", "");
-  for (int i = 0; i < nameCount; i++) if (names[i] == d) return d;
-  return String("eyes");
+  nightOn = prefs.getBool("night", true);
+  nightFrom = prefs.getInt("nfrom", 23);
+  nightTo = prefs.getInt("nto", 7);
 }
 
 bool isEyes(const String &n) { return n.equalsIgnoreCase("eyes"); }
+
+// ---------- night mode ----------
+bool hourInNight(int h) {
+  if (nightFrom == nightTo) return false;
+  return nightFrom < nightTo ? (h >= nightFrom && h < nightTo) : (h >= nightFrom || h < nightTo);
+}
+
+void nightTick(bool force) {   // from service(): re-checks the clock every few seconds
+  static uint32_t last = 0;
+  if (!force && last && millis() - last < 3000) return;
+  last = millis() ? millis() : 1;
+  bool n = false;
+  struct tm tmv;
+  if (nightOn && timeOk() && getLocalTime(&tmv, 0)) n = hourInNight(tmv.tm_hour);
+  if (n != nightNow) {
+    nightNow = n;
+    applySettings();
+    say(String("EVT night=") + (n ? 1 : 0));
+  }
+}
+
+// ---------- allowed phones ----------
+String tokenHash(const String &tok) {   // first 8 bytes of SHA-256, as hex
+  uint8_t h[32];
+  mbedtls_sha256_context c;
+  mbedtls_sha256_init(&c);
+  mbedtls_sha256_starts(&c, 0);
+  mbedtls_sha256_update(&c, (const uint8_t *)tok.c_str(), tok.length());
+  mbedtls_sha256_finish(&c, h);
+  mbedtls_sha256_free(&c);
+  char b[17];
+  for (int i = 0; i < 8; i++) snprintf(b + 2 * i, 3, "%02x", h[i]);
+  return String(b);
+}
+
+bool validToken(const String &t) {
+  if (t.length() < 16 || t.length() > 64) return false;
+  for (size_t i = 0; i < t.length(); i++) if (!isAlphaNumeric(t[i])) return false;
+  return true;
+}
+
+int phoneCount() {
+  String s = prefs.getString("phones", "");
+  if (!s.length()) return 0;
+  int n = 1;
+  for (size_t i = 0; i < s.length(); i++) if (s[i] == ',') n++;
+  return n;
+}
+
+bool phoneKnown(const String &tok) {
+  String s = "," + prefs.getString("phones", "") + ",";
+  return s.indexOf("," + tokenHash(tok) + ",") >= 0;
+}
+
+void addPhone(const String &tok) {   // newest first; the oldest is dropped when the list is full
+  if (phoneKnown(tok)) return;
+  String s = tokenHash(tok), old = prefs.getString("phones", "");
+  int kept = 1, start = 0;
+  while (old.length() && start <= (int)old.length() && kept < MAX_PHONES) {
+    int end = old.indexOf(',', start);
+    if (end < 0) end = old.length();
+    s += "," + old.substring(start, end);
+    kept++;
+    start = end + 1;
+  }
+  prefs.putString("phones", s);
+}
 
 void sendStatus() {
   String s = "STATUS v=" FW_VERSION;
@@ -269,7 +310,6 @@ void sendStatus() {
   s += " rssi=" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0);
   s += " mode=" + modeStr;
   s += " anims=" + String(nameCount);
-  s += " default=" + defaultName();
   s += " city=" + locCity;
   s += " locsrc=" + locSrc;
   s += " autoupdate=" + String(autoUpdate ? 1 : 0);
@@ -279,7 +319,11 @@ void sendStatus() {
   s += " asleep=" + String(sleeping ? 1 : 0);
   s += " bright=" + String(brightness);
   s += " flip=" + String(flipScreen ? 1 : 0);
-  s += " loops=" + String(loopsPerAnim);
+  s += " night=" + String(nightOn ? 1 : 0);
+  s += " nightfrom=" + String(nightFrom);
+  s += " nightto=" + String(nightTo);
+  s += " nightnow=" + String(nightNow ? 1 : 0);
+  s += " phones=" + String(phoneCount());
   s += " touch=" + String(digitalRead(PIN_TOUCH) == HIGH ? 1 : 0);
   s += " best_flappy=" + String(prefs.getUInt("bestF", 0));
   s += " best_dino=" + String(prefs.getUInt("bestD", 0));
@@ -298,21 +342,31 @@ void handleCommand(String line, bool fromBle) {
   cmd.toUpperCase();
   arg.trim();
 
-  // Bluetooth is locked until the phone proves it knows the PIN (the serial cable is trusted).
-  if (fromBle && !bleAuthed && cmd != "AUTH" && cmd != "PING") { say("ERR locked: send AUTH <pin>"); return; }
+  // Bluetooth is locked until the phone is recognised (HELLO) or allowed with a touch. The serial cable is trusted.
+  if (fromBle && !bleAuthed && cmd != "HELLO" && cmd != "PING") {
+    say(cmd == "AUTH" ? "ERR this app is too old: reload it" : "ERR locked: send HELLO <token>");
+    return;
+  }
 
-  bool passive = cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "FILES" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "AUTH" || cmd == "LOCK" || cmd == "GAMES" || cmd == "SHOT";
+  bool passive = cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "GAMES" || cmd == "SHOT";
   if (!passive) markActivity();
 
   if (cmd == "PING") say("PONG");
-  else if (cmd == "AUTH") {
-    if (!fromBle) say("OK auth");
-    else if (millis() < lockUntil) say("ERR too many tries, wait 30s");
-    else if (arg == pinCode) { bleAuthed = true; badTries = 0; say("OK auth"); }
-    else {
-      if (++badTries >= 5) { badTries = 0; lockUntil = millis() + 30000; }
-      say("ERR bad pin");
-    }
+  else if (cmd == "HELLO") {
+    if (!fromBle || bleAuthed) say("OK auth");
+    else if (!validToken(arg)) say("ERR bad token");
+    else if (phoneKnown(arg)) { bleAuthed = true; say("OK auth"); }
+    else if (pairToken.length() || reqPair) say("ERR busy: another phone is pairing");
+    else if (millis() < pairLockUntil) say("ERR wait a few seconds");
+    else { pairToken = arg; pairConn = bleConnSeq; reqPair = true; say("EVT pair=wait"); }
+  } else if (cmd == "UNPAIR") {
+    prefs.remove("phones");
+    say("OK unpaired");   // this link stays open; other phones must be allowed again
+  } else if (cmd == "BLESIM") {   // serial-only test hook: handle a line as if it came over Bluetooth
+    if (fromBle) say("ERR unknown command (HELP)");
+    else if (arg.equalsIgnoreCase("BYE")) { bleAuthed = false; say("OK bye"); }   // simulated disconnect
+    else if (reqPair || pairToken.length()) handleCommand(arg, true);   // a pairing is running: leave its source alone
+    else { pairSim = true; handleCommand(arg, true); if (!reqPair) pairSim = false; }
   } else if (cmd == "UPDATE") {
     String path = "firmware/manifest.json";
     bool apply = true;
@@ -325,46 +379,6 @@ void handleCommand(String line, bool fromBle) {
     }
     if (WiFi.status() != WL_CONNECTED) say("ERR no Wi-Fi");
     else { reqOta = path; reqOtaApply = apply; say(apply ? "OK updating" : "OK checking"); }
-  } else if (cmd == "UP") {
-    char nm[48]; unsigned long sz = 0, crc = 0;
-    if (sscanf(arg.c_str(), "%47s %lu %lx", nm, &sz, &crc) != 3) { say("ERR use: UP <name> <size> <crc32hex>"); }
-    else if (!validAnimName(String(nm))) { say("ERR name: 1-20 letters, digits, - or _"); }
-    else if (sz < 8 || sz > UP_MAX_BYTES) { say("ERR size must be 8.." + String(UP_MAX_BYTES)); }
-    else {
-      upAbortNow();
-      size_t freeB = LittleFS.totalBytes() - LittleFS.usedBytes();
-      String path = "/" + String(nm) + ".anim";
-      size_t credit = 0;
-      if (LittleFS.exists(path)) { File old = LittleFS.open(path, "r"); credit = old.size(); old.close(); }
-      if (sz + 8192 > freeB + credit) say("ERR no space (free " + String(freeB + credit) + " bytes)");
-      else {
-        upFile = LittleFS.open("/" + String(nm) + ".anim.part", "w");
-        if (!upFile) say("ERR cannot create file");
-        else {
-          upName = nm; upSize = sz; upExpectCrc = crc; upGot = 0; upCrc = 0; upLastAck = 0; upLastData = millis();
-          upHead = upTail = 0; upOverflow = false;
-          upActive = true;
-          say("OK up ready");
-        }
-      }
-    }
-  } else if (cmd == "UPABORT") {
-    upAbortNow(); say("OK upload aborted");
-  } else if (cmd == "FILES") {
-    String list = "";
-    File root = LittleFS.open("/");
-    for (File f = root.openNextFile(); f; f = root.openNextFile()) {
-      String n = f.name();
-      if (n.endsWith(".anim")) { if (list.length()) list += ","; list += n.substring(0, n.length() - 5) + ":" + String((unsigned)f.size()); }
-    }
-    root.close();
-    say("FILES total=" + String((unsigned)LittleFS.totalBytes()) + " used=" + String((unsigned)LittleFS.usedBytes()) + " list=" + list);
-  } else if (cmd == "DELETE") {
-    if (!validAnimName(arg)) say("ERR bad name");
-    else if (!LittleFS.exists("/" + arg + ".anim")) say("ERR no such file");
-    else if (playingLocalName == arg) { delPending = arg; reqReload = true; say("OK deleted " + arg); }
-    else if (LittleFS.remove("/" + arg + ".anim")) { say("OK deleted " + arg); reqReload = true; }
-    else say("ERR delete failed");
   } else if (cmd == "SHOW") {
     arg.toLowerCase();
     if (arg == "clock") { reqWidget = 1; say("OK show clock"); }
@@ -408,27 +422,17 @@ void handleCommand(String line, bool fromBle) {
       setLocation(la, lo, nm, src);
       say("OK loc " + locCity + " src=" + locSrc);
     }
-  } else if (cmd == "LOCK") {
-    say("OK locked");
-    bleAuthed = false;
-  } else if (cmd == "PIN") {
-    if (!fromBle && !arg.length()) say("PIN " + pinCode);   // read-out works over the cable only
-    else {
-      bool ok = arg.length() >= 4 && arg.length() <= 8;
-      for (size_t i = 0; i < arg.length(); i++) if (!isDigit(arg[i])) ok = false;
-      if (!ok) say("ERR pin must be 4-8 digits");
-      else { pinCode = arg; prefs.putString("pin", pinCode); say("OK pin changed"); }
-    }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UPDATE [CHECK] UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10|autoupdate 0-1|sleep 0-3600> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD (serial: SCRIPT BEGIN|DATA|RUN)");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>)");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
-    String s = "LIST eyes";   // the built-in face first, then cloud + board animations
+    String s = "LIST eyes";   // the built-in face first, then the cloud animations
     for (int i = 0; i < nameCount; i++) if (!isEyes(names[i])) { s += ","; s += names[i]; }
     say(s);
   } else if (cmd == "PLAY") {
     bool found = false;
-    if (isEyes(arg)) { reqAnim = "eyes"; found = true; }
+    if (isEyes(arg)) { reqEyes = true; say("OK play eyes"); return; }
+    if (WiFi.status() != WL_CONNECTED) { say("ERR animations need Wi-Fi"); return; }
     for (int i = 0; i < nameCount && !found; i++)
       if (names[i].equalsIgnoreCase(arg)) { reqAnim = names[i]; found = true; break; }
     say(found ? "OK play " + reqAnim : "ERR no such animation (is Wi-Fi up?)");
@@ -456,23 +460,17 @@ void handleCommand(String line, bool fromBle) {
       prefs.putInt("sleep", sleepAfterSec);
       lastActivity = millis();
       say("OK sleep " + String(sleepAfterSec));
-    } else if (key == "loops") {
-      loopsPerAnim = constrain(val.toInt(), 1, 10);
-      prefs.putInt("loops", loopsPerAnim);
-      say("OK loops " + String(loopsPerAnim));
+    } else if (key == "night" || key == "nightfrom" || key == "nightto") {
+      int v = val.toInt();
+      if (key == "night") { nightOn = v != 0; prefs.putBool("night", nightOn); v = nightOn ? 1 : 0; }
+      else if (key == "nightfrom") { nightFrom = constrain(v, 0, 23); prefs.putInt("nfrom", nightFrom); v = nightFrom; }
+      else { nightTo = constrain(v, 0, 23); prefs.putInt("nto", nightTo); v = nightTo; }
+      say("OK " + key + " " + String(v));
+      nightTick(true);   // takes effect right away
     } else say("ERR unknown setting");
   } else if (cmd == "EYES") { reqEyes = true; say("OK eyes"); }
   else if (cmd == "MENU") { reqMenu = true; say("OK menu"); }
   else if (cmd == "HOLD") { evHold = true; say("OK hold"); }
-  else if (cmd == "DEFAULT") {
-    String n = arg.length() ? arg : playingName;
-    bool found = false;
-    if (isEyes(n)) { prefs.putString("def", "eyes"); found = true; n = "eyes"; }
-    for (int i = 0; i < nameCount && !found; i++)
-      if (names[i].equalsIgnoreCase(n)) { prefs.putString("def", names[i]); found = true; n = names[i]; break; }
-    say(found ? "OK default " + n : "ERR no such animation");
-  } else if (cmd == "AUTO") { reqAuto = true; say("OK auto"); }
-  else if (cmd == "NEXT") { reqNext = true; say("OK next"); }
   else if (cmd == "GAME") {
     arg.toLowerCase();
     int ci = findCloudGame(arg);
@@ -502,73 +500,19 @@ void handleCommand(String line, bool fromBle) {
   else say("ERR unknown command (HELP)");
 }
 
-void upAbortNow() {
-  upActive = false;
-  if (upFile) { upFile.close(); }
-  LittleFS.remove("/" + upName + ".anim.part");
-  upHead = upTail = 0;
-}
-
-void mergeLocal();
-
-void finalizeUpload() {
-  String part = "/" + upName + ".anim.part", fin = "/" + upName + ".anim";
-  LittleFS.remove(fin);
-  if (!LittleFS.rename(part, fin)) { LittleFS.remove(part); say("ERR rename failed"); return; }
-  if (nameCount > 0) mergeLocal();
-  say("ACK " + String(upGot));
-  say("EVT upload=ok name=" + upName + " bytes=" + String(upGot));
-}
-
-// Called from the main loop: moves buffered bytes to flash and finishes / aborts the upload.
-void upService() {
-  if (upAbortReq) { upAbortReq = false; if (upActive) { upAbortNow(); Serial.println("upload aborted (disconnected)"); } return; }
-  if (!upActive) return;
-  if (upOverflow) { upAbortNow(); say("ERR upload overflow"); return; }
-  uint8_t tmp[256];
-  while (upTail != upHead && upGot < upSize) {
-    size_t n = 0;
-    uint32_t t = upTail;
-    while (t != upHead && n < sizeof tmp && upGot + n < upSize) { tmp[n++] = upRing[t]; t = (t + 1) % UP_RING; }
-    upTail = t;
-    if (upFile.write(tmp, n) != n) { upAbortNow(); say("ERR flash write failed (full?)"); return; }
-    upCrc = crc32Update(upCrc, tmp, n);
-    upGot += n;
-    upLastData = millis();
-    lastActivity = millis();   // an upload is interaction
-    if (upGot - upLastAck >= 1024 && upGot < upSize) { upLastAck = upGot; say("ACK " + String(upGot)); }
-  }
-  if (upGot >= upSize) {
-    upFile.close();
-    upActive = false;
-    String part = "/" + upName + ".anim.part", fin = "/" + upName + ".anim";
-    if (upCrc != upExpectCrc) {
-      LittleFS.remove(part);
-      say("ERR upload crc mismatch");
-      return;
-    }
-    (void)fin;
-    if (playingLocalName == upName) { upDeferred = true; reqReload = true; }   // player has the file open: wait for it
-    else finalizeUpload();
-  } else if (millis() - upLastData > 10000) {
-    upAbortNow();
-    say("ERR upload timeout");
-  }
-}
-
 void idleTick();
 
 void service() {
-  upService();
   idleTick();
   locTick();
+  nightTick(false);
   otaTick();   // runs from every loop that services commands, not just loop(): the player never returns to loop()
   pollSerial();
   char b[CMD_LEN];
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
 }
 
-bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest || reqLoc; }
+bool pendingRequest() { return reqGame || reqAnim.length() || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest || reqLoc || reqPair; }
 
 // ---------- touch ----------
 void touchUpdate() {
@@ -584,14 +528,14 @@ void touchUpdate() {
   if (tDown && !longFired && t - tDownAt >= LONG_MS) { longFired = true; evLong = true; }
 }
 
-// tap = next animation (when cycling), hold = open the menu
+// tap = clock <-> weather / stop an animation (back to the eyes), hold = open the menu
 void navTouch() {
   if (millis() - wakeAt < 1200) { evPress = evTap = evHold = evLong = false; return; }   // the touch that woke it does nothing else
   evPress = false;
   evLong = false;
   if (take(evTap)) {
     if (widgetMode) widgetMode = (widgetMode == 1) ? 2 : 1;   // clock <-> weather
-    else if (cycleAll || holdName.length()) reqNext = true;
+    else if (holdName.length()) reqEyes = true;
     say("EVT touch=tap");
   }
   if (take(evHold)) { reqMenu = true; say("EVT touch=hold"); }
@@ -681,40 +625,41 @@ uint8_t *download(const String &url, size_t &len) {
   return buf;
 }
 
-bool loadIndex() {
-  size_t len;
-  uint8_t *buf = download(String(BASE_URL) + "index.txt", len);
-  if (!buf) return false;
-  int count = 0;
-  String text((char *)buf);
-  free(buf);
-  int start = 0;
+// ---- list cache (NVS): the animation + game lists survive a restart, so the Games menu and the app's lists work
+// before Wi-Fi is up. Written only when the downloaded list differs from the cached one (saves flash wear).
+#define CACHE_MAX 3800                 // NVS strings are limited to ~4000 bytes
+void cachePut(const char *key, const String &v) {
+  if (v.length() > CACHE_MAX) { prefs.remove(key); return; }
+  if (prefs.getString(key, "") != v) prefs.putString(key, v);
+}
+
+int parseAnimList(const String &text) {   // one name per line
+  int count = 0, start = 0;
   while (start < (int)text.length() && count < MAX_ANIMS) {
     int end = text.indexOf('\n', start);
     if (end < 0) end = text.length();
     String line = text.substring(start, end);
     line.trim();
-    if (line.length()) names[count++] = line;
+    if (validAnimName(line)) names[count++] = line;
     start = end + 1;
   }
-  nameCount = count;
-  mergeLocal();
-  say("EVT anims=" + String(nameCount));
-  return nameCount > 0;
+  return count;
 }
 
-// Adds animations stored on the board to the list (cloud ones keep their place).
-void mergeLocal() {
-  File root = LittleFS.open("/");
-  for (File f = root.openNextFile(); f; f = root.openNextFile()) {
-    String n = f.name();
-    if (!n.endsWith(".anim")) continue;
-    n = n.substring(0, n.length() - 5);
-    bool dup = false;
-    for (int i = 0; i < nameCount; i++) if (names[i] == n) { dup = true; break; }
-    if (!dup && nameCount < MAX_ANIMS) names[nameCount++] = n;
-  }
-  root.close();
+bool loadIndex() {
+  size_t len;
+  uint8_t *buf = download(String(BASE_URL) + "index.txt", len);
+  if (!buf) return false;
+  String text((char *)buf);
+  free(buf);
+  int count = parseAnimList(text);
+  if (!count) return false;
+  nameCount = count;
+  String joined;
+  for (int i = 0; i < nameCount; i++) { if (i) joined += '\n'; joined += names[i]; }
+  cachePut("c_anims", joined);
+  say("EVT anims=" + String(nameCount));
+  return true;
 }
 
 // ---------- location ----------
@@ -1191,7 +1136,7 @@ void otaTick() {
     otaValidated = true;
     say("EVT ota=validated");
   }
-  if (autoUpdate && !reqOta.length() && !upActive && WiFi.status() == WL_CONNECTED && modeStr.startsWith("anim")) {
+  if (autoUpdate && !reqOta.length() && WiFi.status() == WL_CONNECTED && modeStr.startsWith("anim")) {
     uint32_t now = millis();
     if ((lastOtaCheck == 0 && now > 90000) || (lastOtaCheck != 0 && now - lastOtaCheck > 6UL * 3600UL * 1000UL)) {
       lastOtaCheck = now ? now : 1;
@@ -1329,12 +1274,14 @@ void runSleepScreen() {
 }
 
 // Falls asleep after `sleepAfterSec` of no interaction, but only while showing the eyes / animations
-// (not during games, the menu, clock/weather, uploads or updates).
+// (not during games, the menu, clock/weather or updates). At night it gets sleepy sooner.
+#define NIGHT_SLEEP_SEC 10
 void idleTick() {
-  if (sleepAfterSec <= 0 || sleeping || reqSleep || upActive) return;
+  if (sleepAfterSec <= 0 || sleeping || reqSleep) return;
   if (!modeStr.startsWith("anim")) return;
   if (pendingRequest()) return;
-  if (millis() - lastActivity > (uint32_t)sleepAfterSec * 1000UL) reqSleep = true;
+  uint32_t after = (nightNow && sleepAfterSec > NIGHT_SLEEP_SEC) ? NIGHT_SLEEP_SEC : sleepAfterSec;
+  if (millis() - lastActivity > after * 1000UL) reqSleep = true;
 }
 
 // ---------- animation playback ----------
@@ -1353,56 +1300,46 @@ bool decodeFrame(ByteSrc &s) {
   return true;
 }
 
-// loops<=0: loop until interrupted. Animations stored on the board win over cloud ones with the same name.
-void playAnim(const String &name, int loops) {
+// Downloads a cloud animation into RAM and plays it at least minLoops times and at least minMs long, then frees it.
+// Returns false only when interrupted (a touch / command took over); true when it finished or could not be played.
+bool playAnim(const String &name, int minLoops, uint32_t minMs) {
   modeStr = "anim:" + name;
   playingName = name;
+  size_t len;
+  loadingWhat = "";                // the screen never shows file names
+  loadingFrame();
+  dlAnimate = true;
+  uint8_t *data = download(String(BASE_URL) + "anims/" + name + ".anim", len);
+  dlAnimate = false;
+  if (!data) { sadScreen("Oops!", "couldn't load that"); waitService(1500); return true; }
+  if (len < 8 || memcmp(data, "ANIM", 4) != 0) { free(data); sadScreen("Oops!", "that one is broken"); waitService(1500); return true; }
   ByteSrc src;
-  uint8_t *data = nullptr;
-  uint8_t hdr[8];
-  String lpath = "/" + name + ".anim";
-  bool local = LittleFS.exists(lpath);
-  playingLocalName = "";
-  if (local) {
-    src.f = LittleFS.open(lpath, "r");
-    src.isFile = true;
-    if (!src.f || src.f.read(hdr, 8) != 8) { src.f.close(); sadScreen("Oops!", "that one is broken"); waitService(1500); return; }
-  } else {
-    size_t len;
-    loadingWhat = "";                // the screen never shows file names
-    loadingFrame();
-    dlAnimate = true;
-    data = download(String(BASE_URL) + "anims/" + name + ".anim", len);
-    dlAnimate = false;
-    if (!data) { sadScreen("Oops!", "couldn't load that"); waitService(1500); return; }
-    if (len < 8) { free(data); sadScreen("Oops!", "that one is broken"); waitService(1500); return; }
-    memcpy(hdr, data, 8);
-    src.mem = data; src.len = len;
-  }
-  auto cleanup = [&]() { if (data) free(data); if (src.isFile) src.f.close(); playingLocalName = ""; };
-  if (memcmp(hdr, "ANIM", 4) != 0) { cleanup(); sadScreen("Oops!", "that one is broken"); waitService(1500); return; }
-  if (local) playingLocalName = name;
-  uint16_t frames = hdr[4] | (hdr[5] << 8);
-  uint16_t delayMs = hdr[6] | (hdr[7] << 8);
-  say("EVT playing=" + name + " frames=" + String(frames) + (local ? " src=board" : " src=cloud"));
+  src.mem = data; src.len = len;
+  uint16_t frames = data[4] | (data[5] << 8);
+  uint16_t delayMs = data[6] | (data[7] << 8);
+  say("EVT playing=" + name + " frames=" + String(frames) + " src=cloud");
 
+  uint32_t start = millis();
   int done = 0;
-  while (loops <= 0 || done < loops) {
+  while (done < minLoops || millis() - start < minMs) {
     memset(prevFrame, 0, FRAME_BYTES);
     src.rewind();
-    for (uint16_t f = 0; f < frames; f++) {
+    uint16_t f = 0;
+    for (; f < frames; f++) {
       uint32_t t0 = millis();
       if (!decodeFrame(src)) break;
       display.clearDisplay();
       display.drawBitmap(0, 0, prevFrame, SCREEN_W, SCREEN_H, SSD1306_WHITE);
       display.display();
-      if (interrupted()) { cleanup(); return; }
+      if (interrupted()) { free(data); return false; }
       long wait = (long)delayMs - (long)(millis() - t0);
       if (wait > 0) delay(wait);
     }
+    if (f == 0) break;             // damaged file: nothing to show
     done++;
   }
-  cleanup();
+  free(data);
+  return true;
 }
 
 // ---------- games ----------
@@ -1572,7 +1509,51 @@ bool safeGameFile(const String &f) {
   return true;
 }
 
-// Reads the game list. Entries this firmware cannot run (newer format / needs newer firmware) or that look wrong are skipped.
+// Checks one catalog entry and stores it as cloudGames[n]. Entries this firmware cannot run (newer format / needs
+// newer firmware) or that look wrong are refused.
+bool addCloudGame(int n, const String &id, const String &title, const String &file, const String &sha, uint32_t size) {
+  String low = id; low.toLowerCase();
+  if (n >= MAX_CLOUD_GAMES) return false;
+  if (!validAnimName(id) || id != low || id.length() > 12 || id == "flappy" || id == "dino") return false;
+  if (!title.length() || title.length() > ES_TITLE_LEN || title.indexOf(',') >= 0 || title.indexOf(':') >= 0 || title.indexOf('|') >= 0) return false;
+  if (sha.length() != 64 || size < ES_HEADER_SIZE + 4 || size > ES_MAX_FILE || !safeGameFile(file)) return false;
+  cloudGames[n].id = id; cloudGames[n].title = title; cloudGames[n].file = file;
+  cloudGames[n].sha = sha; cloudGames[n].size = size;
+  return true;
+}
+
+// cache line per game: id|title|file|size|sha256
+String gamesCacheText() {
+  String s;
+  for (int i = 0; i < cloudGameCount; i++) {
+    if (i) s += '\n';
+    s += cloudGames[i].id + "|" + cloudGames[i].title + "|" + cloudGames[i].file + "|" + String(cloudGames[i].size) + "|" + cloudGames[i].sha;
+  }
+  return s;
+}
+
+void loadCachedLists() {
+  nameCount = parseAnimList(prefs.getString("c_anims", ""));
+  String g = prefs.getString("c_games", "");
+  int n = 0, start = 0;
+  while (start < (int)g.length()) {
+    int end = g.indexOf('\n', start);
+    if (end < 0) end = g.length();
+    String f[5];
+    int p = start;
+    for (int k = 0; k < 5; k++) {
+      int q = (k < 4) ? g.indexOf('|', p) : end;
+      if (q < 0 || q > end) { q = end; }
+      f[k] = g.substring(p, q);
+      p = q + 1;
+    }
+    if (addCloudGame(n, f[0], f[1], f[2], f[4], (uint32_t)f[3].toInt())) n++;
+    start = end + 1;
+  }
+  cloudGameCount = n;
+  Serial.printf("cached lists: %d animations, %d cloud games\n", nameCount, cloudGameCount);
+}
+
 bool loadGames() {
   size_t len = 0;
   uint8_t *buf = download(String(BASE_URL) + "games/index.json", len);
@@ -1583,21 +1564,13 @@ bool loadGames() {
   if (err) { say("EVT games=bad"); return false; }
   int n = 0;
   for (JsonObject g : doc["games"].as<JsonArray>()) {
-    if (n >= MAX_CLOUD_GAMES) break;
-    String id = g["id"] | "", title = g["title"] | "", file = g["file"] | "", sha = g["sha256"] | "", fw = g["fw"] | "0.0.0";
-    uint32_t size = g["size"] | 0;
+    String fw = g["fw"] | "0.0.0";
     int fmt = g["format"] | 0;
-    String low = id; low.toLowerCase();
     if (fmt != ES_FORMAT_VERSION || cmpVersion(fw, FW_VERSION) > 0) continue;
-    if (!validAnimName(id) || id != low || id.length() > 12 || id == "flappy" || id == "dino") continue;
-    if (!title.length() || title.length() > ES_TITLE_LEN || title.indexOf(',') >= 0 || title.indexOf(':') >= 0) continue;
-    if (sha.length() != 64 || size < ES_HEADER_SIZE + 4 || size > ES_MAX_FILE || !safeGameFile(file)) continue;
-    cloudGames[n].id = id; cloudGames[n].title = title; cloudGames[n].file = file;
-    cloudGames[n].sha = sha; cloudGames[n].size = size;
-    n++;
+    if (addCloudGame(n, g["id"] | "", g["title"] | "", g["file"] | "", g["sha256"] | "", g["size"] | 0)) n++;
   }
   cloudGameCount = n;
-  gamesLoaded = true;
+  cachePut("c_games", gamesCacheText());
   say("EVT games=" + String(n));
   return true;
 }
@@ -1862,8 +1835,7 @@ void runGame(int g) {
   }
   evPress = evTap = evHold = evLong = false;
   reqExit = false;
-  cycleAll = false;   // back to the default eyes
-  holdName = "";
+  holdName = "";      // back to the eyes
   widgetMode = 0;
   modeStr = "anim";
 }
@@ -1926,25 +1898,59 @@ void runGamesMenu() {
 
 void showInfo() {
   String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("no WiFi");
-  infoScreen(FW_VERSION, bleName.c_str(), pinCode.c_str(), ip.c_str());
+  infoScreen(FW_VERSION, bleName.c_str(), phoneCount(), ip.c_str());
   waitService(6000);
 }
 
 void runMenu() {
-  static const char *const labels[] = {"Eyes", "Animations", "Clock", "Weather", "Games", "Info"};
-  static const int icons[] = {IC_EYES, IC_ANIMS, IC_CLOCK, IC_WEATHER, IC_GAMES, IC_INFO};
+  static const char *const labels[] = {"Eyes", "Clock & Weather", "Games", "Info"};
+  static const int icons[] = {IC_EYES, IC_CLOCK, IC_GAMES, IC_INFO};
   modeStr = "menu";
   say("EVT mode=menu");
-  int sel = runCarousel("MENU", labels, icons, nullptr, 6);
-  modeStr = "anim";   // timed out / a command took over: keep whatever was playing
+  int sel = runCarousel("MENU", labels, icons, nullptr, 4);
+  modeStr = "anim";   // timed out / a command took over: keep whatever was showing
   switch (sel) {
-    case 0: cycleAll = false; holdName = ""; widgetMode = 0; break;
-    case 1: cycleAll = true; holdName = ""; widgetMode = 0; break;
-    case 2: widgetMode = 1; break;
-    case 3: widgetMode = 2; break;
-    case 4: runGamesMenu(); break;
-    case 5: showInfo(); break;
+    case 0: holdName = ""; widgetMode = 0; break;
+    case 1: widgetMode = 1; break;          // a tap switches clock <-> weather
+    case 2: runGamesMenu(); break;
+    case 3: showInfo(); break;
   }
+}
+
+// "New phone! tap me": a touch allows the phone (remembered), a hold or 30 s without a touch refuses it.
+void runPairScreen() {
+  modeStr = "pair";
+  say("EVT mode=pair");
+  evPress = evTap = evHold = evLong = false;
+  uint32_t t0 = millis();
+  int result = 0;                    // 1 allowed, -1 refused, -2 phone went away
+  while (!result) {
+    service();
+    touchUpdate();
+    if (take(evTap)) result = 1;
+    else if (take(evHold)) result = -1;
+    else if (millis() - t0 > PAIR_WAIT_MS) result = -1;
+    else if (!pairSim && (!bleConnected || pairConn != bleConnSeq)) result = -2;
+    evPress = evLong = false;
+    pairScreen(millis() - t0, PAIR_WAIT_MS);
+    delay(25);
+  }
+  if (result == 1 && !pairSim && pairConn != bleConnSeq) result = -2;   // the asking phone left just now
+  if (result == 1) {
+    addPhone(pairToken);
+    bleAuthed = true;
+    say("EVT pair=ok phones=" + String(phoneCount()));
+    say("OK auth");
+    display.invertDisplay(true); delay(90); display.invertDisplay(false);
+  } else {
+    say(result == -1 ? "EVT pair=refused" : "EVT pair=gone");
+    if (result == -1) pairLockUntil = millis() + 10000;
+  }
+  pairToken = "";
+  pairSim = false;
+  wakeAt = millis();                 // the touch that answered does nothing else
+  evPress = evTap = evHold = evLong = false;
+  modeStr = "anim";
 }
 
 // ---------- Bluetooth ----------
@@ -1952,28 +1958,15 @@ class ServerCb : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *s, NimBLEConnInfo &info) override {
     bleConnected = true;
     bleAuthed = false;
+    bleConnSeq++;
     markActivity();
     s->updateConnParams(info.getConnHandle(), 12, 24, 0, 400);   // 15-30 ms interval, 4 s supervision timeout
   }
   void onDisconnect(NimBLEServer *s, NimBLEConnInfo &info, int reason) override {
     bleConnected = false;
     bleAuthed = false;
-    upAbortReq = true;
+    bleConnSeq++;
     NimBLEDevice::startAdvertising();
-  }
-};
-
-class UpCb : public NimBLECharacteristicCallbacks {
-  void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &info) override {
-    if (!bleAuthed || !upActive) return;
-    NimBLEAttValue v = c->getValue();
-    const uint8_t *d = v.data();
-    for (size_t i = 0; i < v.length(); i++) {
-      uint32_t nx = (upHead + 1) % UP_RING;
-      if (nx == upTail) { upOverflow = true; return; }
-      upRing[upHead] = d[i];
-      upHead = nx;
-    }
   }
 };
 
@@ -2001,8 +1994,6 @@ void startBLE() {
   NimBLECharacteristic *rx = svc->createCharacteristic(BLE_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   rx->setCallbacks(new RxCb());
   pTx = svc->createCharacteristic(BLE_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
-  NimBLECharacteristic *up = svc->createCharacteristic(BLE_UP_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
-  up->setCallbacks(new UpCb());
   svc->start();
 
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
@@ -2026,8 +2017,7 @@ bool handleRequests() {
   if (reqOta.length()) { String p = reqOta; reqOta = ""; otaRun(p, reqOtaApply); return true; }
   if (reqScriptTest) { reqScriptTest = false; runScriptTest(); return true; }
   if (reqLoc) { reqLoc = false; ipLocate(); return true; }
-  if (upDeferred) { upDeferred = false; finalizeUpload(); }
-  if (delPending.length()) { LittleFS.remove("/" + delPending + ".anim"); delPending = ""; }
+  if (reqPair) { reqPair = false; runPairScreen(); setupDrawn = false; return true; }
   if (reqMenu) {
     reqMenu = false;
     runMenu();
@@ -2035,7 +2025,7 @@ bool handleRequests() {
     return true;
   }
   if (reqWidget) { widgetMode = reqWidget; reqWidget = 0; }
-  if (reqEyes) { reqEyes = false; cycleAll = false; holdName = ""; widgetMode = 0; }
+  if (reqEyes) { reqEyes = false; holdName = ""; widgetMode = 0; }
   if (reqGame) {
     int g = reqGame; reqGame = 0;
     runGame(g);
@@ -2046,7 +2036,7 @@ bool handleRequests() {
     reqWifi = false;
     wifiTried = false; wifiUp = false; lastIndexTry = 0;
     WiFi.disconnect();
-    nameCount = 0; currentIdx = -1; holdName = "";
+    listsFresh = false; holdName = "";   // the cached lists stay until the new network delivers fresh ones
     setupDrawn = false;
     return true;
   }
@@ -2055,14 +2045,12 @@ bool handleRequests() {
     if (WiFi.status() == WL_CONNECTED) { loadIndex(); loadGames(); }
     return true;
   }
-  if (reqAnim.length()) { holdName = reqAnim; reqAnim = ""; reqNext = reqAuto = false; widgetMode = 0; return true; }
-  if (reqAuto) { holdName = ""; cycleAll = true; reqAuto = false; widgetMode = 0; }
-  if (reqNext) { holdName = ""; cycleAll = true; reqNext = false; widgetMode = 0; }
+  if (reqAnim.length()) { holdName = reqAnim; reqAnim = ""; widgetMode = 0; return true; }
   return false;
 }
 
-// The built-in face: runs faces/eyes.es on the VM. A tap goes to the face (it gets happy; 3 quick taps = love),
-// unless all animations are cycling (then a tap = next). Hold = menu. maxMs > 0: come back after that long.
+// The built-in face: runs faces/eyes.es on the VM. A tap goes to the face (it gets happy; 3 quick taps = love).
+// Hold = menu. maxMs > 0: come back after that long.
 // The face keeps its state between calls, so coming back here does not make it jump.
 void runEyes(uint32_t maxMs) {
   if (!faceReady) {
@@ -2074,7 +2062,6 @@ void runEyes(uint32_t maxMs) {
   if (modeStr != "anim:eyes") say("EVT playing=eyes frames=0 src=board");
   modeStr = "anim:eyes";
   playingName = "eyes";
-  playingLocalName = "";
   if (!faceStarted) {
     gHost.t0 = millis();
     if (esStart(faceVm) == ES_ERROR) { say("ERR face " + String(esErrName(faceVm.err))); waitService(3000); return; }
@@ -2086,7 +2073,7 @@ void runEyes(uint32_t maxMs) {
     service();
     touchUpdate();
     if (millis() - wakeAt < 1200) evPress = evTap = evHold = evLong = false;   // the touch that woke it does nothing else
-    bool tapped = !cycleAll && take(evTap);
+    bool tapped = take(evTap);
     navTouch();
     if (pendingRequest()) break;
     gHost.tap = tapped;
@@ -2116,19 +2103,10 @@ void setup() {
     Serial.println("SSD1306 not found");
     for (;;) delay(1000);
   }
-  if (!LittleFS.begin(true)) Serial.println("LittleFS mount failed");
-  {
-    File root = LittleFS.open("/");
-    for (File f = root.openNextFile(); f; f = root.openNextFile()) {
-      String n = f.name();
-      if (n.endsWith(".part")) { f.close(); LittleFS.remove("/" + n); }
-    }
-    root.close();
-  }
-  // 0.8.0: the built-in eyes replace "test96" as the default (test96 was only the old fallback)
-  if (!prefs.getBool("mig08", false)) {
-    if (prefs.getString("def", "") == "test96") prefs.remove("def");
-    prefs.putBool("mig08", true);
+  // 0.9.0: no more PIN (touch to pair), default animation, cycle mode or plays-per-animation setting
+  if (!prefs.getBool("mig09", false)) {
+    prefs.remove("pin"); prefs.remove("def"); prefs.remove("loops"); prefs.remove("mig08");
+    prefs.putBool("mig09", true);
   }
   loadSettings();
   applySettings();
@@ -2138,11 +2116,10 @@ void setup() {
   locCity = prefs.getString("city", locCity);
   locSrc = prefs.getString("locsrc", prefs.isKey("city") ? "manual" : "default");
   tzOffset = prefs.getInt("tz", tzOffset);
-  pinCode = prefs.getString("pin", "");
-  if (!pinCode.length()) { pinCode = String(random(100000, 1000000)); prefs.putString("pin", pinCode); }
+  loadCachedLists();
   startBLE();
   Serial.println("EyeBot " FW_VERSION " ready, BLE name " + bleName);
-  bootAnimation(FW_VERSION, (String("PIN ") + pinCode).c_str());
+  bootAnimation(FW_VERSION);
 }
 
 void loop() {
@@ -2151,7 +2128,7 @@ void loop() {
 
   if (!haveCreds()) {
     modeStr = "setup";
-    setupScreen(bleName.c_str(), pinCode.c_str(), bleAuthed);
+    setupScreen(bleName.c_str(), bleAuthed);
     waitService(100);
     return;
   }
@@ -2180,19 +2157,20 @@ void loop() {
     say("EVT wifi=ok ip=" + WiFi.localIP().toString());
     startTime();
   }
-  if (nameCount == 0 && (lastIndexTry == 0 || millis() - lastIndexTry > 30000)) {
+  // fresh lists once per connection; with nothing cached the loading screen shows, otherwise it refreshes quietly
+  uint32_t retry = nameCount ? 300000UL : 30000UL;
+  if (!listsFresh && (lastIndexTry == 0 || millis() - lastIndexTry > retry)) {
     lastIndexTry = millis();
-    loadingWhat = "";
-    loadingFrame();
-    dlAnimate = true;
-    if (loadIndex() && !gamesLoaded) loadGames();   // a missing game list is not fatal: built-in games still work
+    bool show = nameCount == 0;
+    if (show) { loadingWhat = ""; loadingFrame(); dlAnimate = true; }
+    if (loadIndex()) { listsFresh = true; loadGames(); }   // a missing game list is not fatal: built-in games still work
     dlAnimate = false;
     return;
   }
-  String target;
-  if (holdName.length()) target = holdName;
-  else if (cycleAll && nameCount > 0) { currentIdx = (currentIdx + 1) % nameCount; target = names[currentIdx]; }
-  else target = defaultName();
-  if (isEyes(target) || nameCount == 0) runEyes(nameCount == 0 ? 10000 : 0);
-  else playAnim(target, (cycleAll && !holdName.length()) ? loopsPerAnim : 0);
+  if (holdName.length()) {
+    String n = holdName;
+    if (playAnim(n, PLAY_MIN_LOOPS, PLAY_MIN_MS) && holdName == n) holdName = "";   // played: back to the eyes
+    return;
+  }
+  runEyes(listsFresh ? 0 : 30000);   // until the lists are fresh, come back now and then to retry
 }

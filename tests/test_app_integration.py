@@ -1,12 +1,11 @@
 """
-Runs the REAL web app (index.html + upload.js) in headless Edge/Chrome against a simulated EyeBot (tests/mock_device.js)
-and drives it like a user: connect, unlock with the PIN, pick a GIF, preview, send, see it listed, play, delete.
+Runs the REAL web app (index.html + update.js) in headless Edge/Chrome against a simulated EyeBot (tests/mock_device.js)
+and drives it like a user: connect, allow the phone with a touch on the robot, animations, games, location, night mode,
+developer mode, sleep setting, updates, reconnect (no touch needed the second time) and a refused pairing.
 
   python tests/test_app_integration.py
 """
-import base64
 import http.server
-import io
 import json
 import os
 import subprocess
@@ -16,26 +15,16 @@ import threading
 import time
 from pathlib import Path
 
-from PIL import Image, ImageDraw
-
 ROOT = Path(__file__).resolve().parent.parent
 APP = ROOT / "docs" / "app"
 BROWSERS = [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe"]
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
 browser = next((b for b in BROWSERS if os.path.exists(b)), None)
 if not browser:
     print("SKIP  no Edge/Chrome found")
     sys.exit(0)
-
-frames = []
-for i in range(6):
-    im = Image.new("RGB", (128, 64), (0, 0, 0))
-    ImageDraw.Draw(im).ellipse([10 + i * 14, 12, 40 + i * 14, 42], fill=(255, 255, 255))
-    frames.append(im)
-gif = io.BytesIO()
-frames[0].save(gif, format="GIF", save_all=True, append_images=frames[1:], duration=120, loop=0, disposal=2)
-B64 = base64.b64encode(gif.getvalue()).decode()
 
 DRIVER = r"""
 (async () => {
@@ -48,17 +37,25 @@ DRIVER = r"""
   window.confirm = () => true;
   try {
     ok('page loaded without the Bluetooth warning', getComputedStyle($('banner')).display === 'none');
-    ok('upload card exists, send disabled before connecting', !!$('upSend') && $('upSend').disabled);
+    ok('no PIN box any more', !$('pin') && !$('btnUnlock'));
+    ok('removed features are gone (uploads, cycle, default, loops)', !$('upSend') && !$('btnAuto') && !$('btnNext') && !$('btnDefault') && !$('loops'));
+    ok('developer log hidden by default', $('devCard').hidden === true);
 
-    $('pin').value = '000000';
+    // first connection: the robot asks for a touch, the "finger" taps, the phone is allowed
     $('btnConnect').click();
     ok('connects to the device', await waitFor(() => $('chipText').textContent.startsWith('Connected')));
-    ok('wrong PIN is refused', await waitFor(() => M.commands.includes('AUTH 000000')) && !M.authed);
-    $('pin').value = '102608';
-    $('btnUnlock').click();
-    ok('correct PIN unlocks', await waitFor(() => M.authed));
-    ok('status shows up after unlock', await waitFor(() => $('sCity').textContent === 'Pune'));
+    ok('app introduces itself with HELLO <token>', await waitFor(() => M.commands.some(c => /^HELLO [0-9a-f]{32}$/.test(c))), M.commands.join('|'));
+    ok('"touch the robot" shown while it waits', await waitFor(() => $('pairBox').style.display === 'block'));
+    ok('allowed after the touch', await waitFor(() => M.authed));
+    ok('pairing hint hidden again', await waitFor(() => $('pairBox').style.display === 'none'));
+    const token = localStorage.getItem('eyebotToken');
+    ok('token kept in the browser', /^[0-9a-f]{32}$/.test(token || ''), token);
+    ok('status shows up', await waitFor(() => $('sCity').textContent === 'Pune'));
+    ok('paired phones shown', await waitFor(() => $('sPhones').textContent === '1'), $('sPhones').textContent);
     ok('weather tile filled', await waitFor(() => $('wxTemp').textContent.includes('31')));
+    ok('animations listed', await waitFor(() => document.querySelectorAll('#anims button').length === 3));
+    [...document.querySelectorAll('#anims button')].find(b => b.dataset.name === 'happy').click();
+    ok('tapping an animation sends PLAY', await waitFor(() => M.played.includes('happy')));
     ok('cloud games listed with the Wi-Fi mark', await waitFor(() => document.querySelectorAll('.cloudgame').length === 2), document.querySelectorAll('.cloudgame').length);
     ok('cloud game button shows title + wifi mark', [...document.querySelectorAll('.cloudgame')].some(b => b.textContent.includes('Heli Cave') && b.textContent.includes('📶')));
     [...document.querySelectorAll('.cloudgame')].find(b => b.textContent.includes('Stack')).click();
@@ -74,53 +71,24 @@ DRIVER = r"""
     window.fetch = realFetch;
     $('btnLocAuto').click();
     ok('"Auto" asks the robot to locate itself', await waitFor(() => (M.locs || []).includes('AUTO')));
-    ok('storage bar + empty list shown', await waitFor(() => $('upStorageText').textContent.includes('used of')));
 
-    // pick a GIF the way a user would (file input)
-    const bin = atob('__B64__'); const arr = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-    const dt = new DataTransfer(); dt.items.add(new File([arr], 'Bouncing Ball!.gif', { type: 'image/gif' }));
-    $('upFile').files = dt.files; $('upFile').onchange();
-    ok('GIF converted and previewed', await waitFor(() => /6 frames/.test($('upStats').textContent), 15000), $('upStats').textContent);
-    ok('stats mention delay and size', /120 ms/.test($('upStats').textContent) && /KB/.test($('upStats').textContent), $('upStats').textContent);
-    const px = $('upPreview').getContext('2d').getImageData(0, 0, 128, 64).data;
-    let lit = 0; for (let i = 0; i < px.length; i += 4) if (px[i] > 150) lit++;
-    ok('preview canvas shows the picture', lit > 200, lit);
-    ok('name suggested from the file name', $('upName').value === 'Bouncing_Ball', $('upName').value);
-    ok('send button enabled', await waitFor(() => !$('upSend').disabled));
+    // ---------------- night mode ----------------
+    ok('night mode reflects the robot (on, 11 pm - 7 am)', await waitFor(() => $('night').checked && $('nightFrom').value === '23' && $('nightTo').value === '7'),
+       $('night').checked + ' ' + $('nightFrom').value + ' ' + $('nightTo').value);
+    ok('hours shown as am/pm', $('nightFrom').selectedOptions[0].textContent === '11 pm', $('nightFrom').selectedOptions[0].textContent);
+    $('nightFrom').value = '22'; $('nightFrom').onchange();
+    ok('changing "From" sends SET nightfrom 22', await waitFor(() => M.commands.includes('SET nightfrom 22')));
+    $('night').checked = false; $('night').onchange();
+    ok('switching it off sends SET night 0', await waitFor(() => M.commands.includes('SET night 0')));
+    ok('"off" shown', await waitFor(() => /off/.test($('nightNow').textContent)), $('nightNow').textContent);
 
-    // bad name blocks sending
-    $('upName').value = 'bad name!'; $('upName').oninput();
-    ok('invalid name disables send', $('upSend').disabled);
-    $('upName').value = 'ball'; $('upName').oninput();
-    ok('valid name enables send', !$('upSend').disabled);
-
-    $('upSend').click();
-    ok('device received a verified upload', await waitFor(() => M.uploads.length === 1, 20000));
-    const up = M.uploads[0];
-    ok('uploaded under the chosen name', up && up.name === 'ball');
-    const back = window.EyeAnim.decodeAnim(up.bytes);
-    ok('uploaded file is a valid .anim with 6 frames at 120 ms', back.frames.length === 6 && back.delay === 120, back.frames.length + ' / ' + back.delay);
-    ok('data went out in chunks of at most 160 bytes', M.maxWriteLen <= 160 && M.chunks > 5, M.maxWriteLen + ' / ' + M.chunks);
-    ok('app asked the device to play it afterwards', await waitFor(() => M.played.includes('ball')));
-    ok('stored list shows the animation', await waitFor(() => $('upList').textContent.includes('ball')), $('upList').textContent);
-
-    // delete from the list
-    const del = [...$('upList').querySelectorAll('button')].find(b => b.title === 'Delete');
-    del.click();
-    ok('delete removes it from the device and list', await waitFor(() => !M.files.ball && !$('upList').textContent.includes('ball')), $('upList').textContent);
-
-    // device with older firmware (no upload characteristic)
-    ok('save .anim button works offline', !$('upDownload').disabled);
-
-    // a transfer the device rejects (bad CRC) must show an error and not hang
-    const origCrc = window.EyeAnim.crc32;
-    M.crc = origCrc;                                      // the simulated device keeps the real checksum
-    window.EyeAnim.crc32 = () => 1;                       // corrupt the checksum the app announces
-    $('upSend').click();
-    ok('corrupt transfer is reported as an error', await waitFor(() => /crc|mismatch/i.test($('upStats').textContent), 20000), $('upStats').textContent);
-    window.EyeAnim.crc32 = origCrc;
-    ok('nothing stored after the failed transfer', Object.keys(M.files).length === 0);
-    ok('app recovers: send enabled again', await waitFor(() => !$('upSend').disabled));
+    // ---------------- developer mode ----------------
+    for (let i = 0; i < 5; i++) document.querySelector('header .eyes').dispatchEvent(new MouseEvent('click'));
+    ok('5 taps on the logo show the developer log', $('devCard').hidden === false);
+    $('raw').value = 'PING'; $('btnRaw').click();
+    ok('raw command box works', await waitFor(() => $('log').textContent.includes('PONG')));
+    for (let i = 0; i < 5; i++) document.querySelector('header .eyes').dispatchEvent(new MouseEvent('click'));
+    ok('5 more taps hide it again', $('devCard').hidden === true);
 
     // ---------------- sleep setting ----------------
     ok('sleep setting enabled and shows the device value (45 s is a custom value)', await waitFor(() => !$('sleepSel').disabled && $('sleepSel').value === '45'), $('sleepSel').value);
@@ -155,19 +123,34 @@ DRIVER = r"""
     ok('app notices the restart (disconnected)', await waitFor(() => $('chipText').textContent === 'Disconnected', 8000), $('chipText').textContent);
     ok('restart message shown', /restart|Reconnect|Installed/i.test($('otaMsg').textContent), $('otaMsg').textContent);
     ok('update controls disabled while disconnected', $('otaCheck').disabled && $('otaInstall').disabled);
-    // reconnect: PIN is remembered, so it unlocks by itself
+
+    // reconnect: the robot knows this phone, so no touch is needed
+    const prompts = M.pairPrompts;
     $('btnConnect').click();
     ok('reconnects after the restart', await waitFor(() => $('chipText').textContent.startsWith('Connected'), 8000));
-    ok('unlocks again with the saved PIN', await waitFor(() => M.authed, 5000));
+    ok('known phone: allowed again without a touch', (await waitFor(() => M.authed, 5000)) && M.pairPrompts === prompts, M.pairPrompts + ' vs ' + prompts);
     ok('version shown again after reconnect', await waitFor(() => $('otaVer').textContent.includes('v0.4.0'), 6000));
+
+    // forget all phones, reconnect, nobody touches the robot -> refused, "ask again" works
+    $('btnUnpair').click();
+    ok('"Forget all paired phones" sends UNPAIR', await waitFor(() => M.commands.includes('UNPAIR') && M.phones.length === 0));
+    M.touch = 'none';
+    (await navigator.bluetooth.requestDevice({})).gatt.disconnect();
+    ok('disconnected', await waitFor(() => $('chipText').textContent === 'Disconnected'));
+    $('btnConnect').click();
+    ok('asks for a touch again', await waitFor(() => $('pairBox').style.display === 'block'));
+    ok('no touch: refusal shown with "Ask again"', await waitFor(() => !$('btnPair').hidden && /didn/.test($('pairText').textContent)), $('pairText').textContent);
+    ok('still locked', !M.authed);
+    M.touch = 'tap';
+    $('btnPair').click();
+    ok('"Ask again" + touch = allowed', await waitFor(() => M.authed && $('pairBox').style.display === 'none'));
   } catch (e) { ok('driver crashed', false, e && e.stack || e); }
   await fetch('/result', { method: 'POST', body: JSON.stringify(checks) });
 })();
-""".replace("__B64__", B64)
+"""
 
 result = []
 got = threading.Event()
-js_errors = []
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -189,7 +172,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send((ROOT / "tests" / "mock_device.js").read_bytes(), "text/javascript")
         elif p == "/driver.js":
             self.send(DRIVER.encode(), "text/javascript")
-        elif p in ("/protocol.js", "/anim.js", "/convert.js", "/upload.js", "/update.js", "/manifest.webmanifest", "/icon.svg"):
+        elif p in ("/protocol.js", "/update.js", "/manifest.webmanifest", "/icon.svg"):
             ct = "text/javascript" if p.endswith(".js") else ("image/svg+xml" if p.endswith(".svg") else "application/json")
             self.send((APP / p[1:]).read_bytes(), ct)
         else:
@@ -206,11 +189,15 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 port = srv.server_address[1]
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-    proc = subprocess.Popen([browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+    extra = ["--no-sandbox"] if os.name != "nt" else []
+    proc = subprocess.Popen([browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", *extra,
                              f"--user-data-dir={Path(td) / 'profile'}", f"http://127.0.0.1:{port}/"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ok = got.wait(120)
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+    else:
+        proc.kill()
     time.sleep(1.5)
 srv.shutdown()
 if not ok:

@@ -1,11 +1,12 @@
 // A fake EyeBot for testing the web app without Bluetooth hardware. Injected BEFORE the app scripts.
-// It implements the same text protocol as the firmware (PIN lock, UP/ACK upload with CRC check, FILES, ...).
+// It implements the same text protocol as the firmware (touch-to-pair with HELLO <token>, STATUS, LOC, GAMES, ...).
+// state.touch decides what the "finger" does when the robot asks to allow a new phone: 'tap' | 'none'.
 (function () {
   const SVC = '7e5a0001-eb0b-4a6e-9c1e-3d1f5c0e1a01', RX = '7e5a0002-eb0b-4a6e-9c1e-3d1f5c0e1a01',
-        TX = '7e5a0003-eb0b-4a6e-9c1e-3d1f5c0e1a01', UP = '7e5a0004-eb0b-4a6e-9c1e-3d1f5c0e1a01';
+        TX = '7e5a0003-eb0b-4a6e-9c1e-3d1f5c0e1a01';
   const state = window.__mock = {
-    authed: false, pin: '102608', files: {}, up: null, uploads: [], commands: [], played: [], maxWriteLen: 0, chunks: 0,
-    hasUpload: true, autoupdate: true, otaError: null, otaNewer: true
+    authed: false, phones: [], touch: 'tap', pairPrompts: 0, commands: [], played: [],
+    autoupdate: true, otaError: null, otaNewer: true, night: 1, nightfrom: 23, nightto: 7, connects: 0
   };
   const txListeners = [];
   let rxBuf = '';
@@ -19,25 +20,30 @@
       setTimeout(() => txListeners.forEach(f => f({ target: { value: dv } })), 0);
     }
   }
-  const filesLine = () => {
-    const used = Object.values(state.files).reduce((s, b) => s + b.length, 8192);
-    return 'FILES total=983040 used=' + used + ' list=' + Object.entries(state.files).map(([n, b]) => n + ':' + b.length).join(',');
-  };
 
   function handle(line) {
     state.commands.push(line);
     const sp = line.indexOf(' ');
     const cmd = (sp < 0 ? line : line.slice(0, sp)).toUpperCase(), arg = sp < 0 ? '' : line.slice(sp + 1).trim();
     if (cmd === 'PING') return notify('PONG');
-    if (cmd === 'AUTH') {
-      if (arg === state.pin) { state.authed = true; return notify('OK auth'); }
-      return notify('ERR bad pin');
+    if (cmd === 'HELLO') {
+      if (state.authed) return notify('OK auth');
+      if (!/^[A-Za-z0-9]{16,64}$/.test(arg)) return notify('ERR bad token');
+      if (state.phones.includes(arg)) { state.authed = true; return notify('OK auth'); }
+      state.pairPrompts++;
+      notify('EVT pair=wait');
+      return setTimeout(() => {
+        if (state.touch === 'tap') { state.phones.push(arg); state.authed = true; notify('EVT pair=ok phones=' + state.phones.length); notify('OK auth'); }
+        else notify('EVT pair=refused');
+      }, 300);
     }
-    if (!state.authed) return notify('ERR locked: send AUTH <pin>');
+    if (!state.authed) return notify('ERR locked: send HELLO <token>');
     switch (cmd) {
-      case 'STATUS': return notify('STATUS v=0.4.0 wifi=1 ssid=Mock Net ip=1.2.3.4 rssi=-50 mode=anim:a anims=3 default=a city=Pune locsrc=manual bright=255 flip=0 loops=2 touch=0 best_flappy=0 best_dino=0 games=2 heap=100000 up=5 sleep=45 asleep=0 autoupdate=' + (state.autoupdate ? 1 : 0) + ' part=app0 ota=valid');
-      case 'LIST': return notify('LIST a,b,' + Object.keys(state.files).join(','));
-      case 'FILES': return notify(filesLine());
+      case 'STATUS': return notify('STATUS v=0.4.0 wifi=1 ssid=Mock Net ip=1.2.3.4 rssi=-50 mode=anim:eyes anims=3 city=Pune locsrc=manual bright=255 flip=0' +
+        ' night=' + state.night + ' nightfrom=' + state.nightfrom + ' nightto=' + state.nightto + ' nightnow=0 phones=' + state.phones.length +
+        ' touch=0 best_flappy=0 best_dino=0 games=2 heap=100000 up=5 sleep=45 asleep=0 autoupdate=' + (state.autoupdate ? 1 : 0) + ' part=app0 ota=valid');
+      case 'LIST': return notify('LIST eyes,happy,love');
+      case 'UNPAIR': state.phones = []; return notify('OK unpaired');
       case 'LOC': {
         state.locs = (state.locs || []).concat(arg);
         if (arg.toUpperCase() === 'AUTO') { notify('OK loc auto'); return setTimeout(() => notify('EVT loc=auto city=Udaipur'), 60); }
@@ -48,11 +54,12 @@
       case 'GAME': state.games = (state.games || []).concat(arg); return notify('OK game ' + arg);
       case 'WEATHER': return notify('WEATHER temp=31.2 feels=33.0 code=0 hum=40 wind=9.4 hi=35.1 lo=24.0 day=1 city=Pune');
       case 'PLAY': state.played.push(arg); return notify('OK play ' + arg);
-      case 'DELETE': if (state.files[arg]) { delete state.files[arg]; return notify('OK deleted ' + arg); } return notify('ERR no such file');
       case 'SET': {
-        const mm = /^autoupdate (\d)$/.exec(arg);
-        if (mm) { state.autoupdate = mm[1] === '1'; return notify('OK autoupdate ' + mm[1]); }
-        return notify('OK');
+        const mm = /^(\w+) (\d+)$/.exec(arg);
+        if (!mm) return notify('ERR use: SET <key> <value>');
+        if (mm[1] === 'autoupdate') state.autoupdate = mm[2] === '1';
+        if (['night', 'nightfrom', 'nightto'].includes(mm[1])) state[mm[1]] = +mm[2];
+        return notify('OK ' + mm[1] + ' ' + mm[2]);
       }
       case 'UPDATE': {
         if (arg.toUpperCase() === 'CHECK') return notify('UPDATE current=0.4.0 available=' + (state.otaNewer ? '0.4.1' : '0.4.0') + ' newer=' + (state.otaNewer ? 1 : 0));
@@ -62,32 +69,7 @@
         steps.forEach((s, i) => setTimeout(() => notify(s), 80 * (i + 1)));
         return setTimeout(() => { state.rebooted = true; device.gatt.disconnect(); }, 80 * steps.length + 300);
       }
-      case 'UPABORT': state.up = null; return notify('OK upload aborted');
-      case 'UP': {
-        const m = /^(\S+) (\d+) ([0-9a-f]+)$/i.exec(arg);
-        if (!m) return notify('ERR use: UP <name> <size> <crc32hex>');
-        if (!/^[A-Za-z0-9_-]{1,20}$/.test(m[1])) return notify('ERR name: 1-20 letters, digits, - or _');
-        state.up = { name: m[1], size: +m[2], crc: parseInt(m[3], 16), parts: [], got: 0, lastAck: 0 };
-        return notify('OK up ready');
-      }
       default: return notify('OK');
-    }
-  }
-
-  function onUpData(data) {
-    const u = state.up;
-    state.chunks++; state.maxWriteLen = Math.max(state.maxWriteLen, data.length);
-    if (!u || !state.authed) return;
-    u.parts.push(Uint8Array.from(data)); u.got += data.length;
-    if (u.got - u.lastAck >= 1024 && u.got < u.size) { u.lastAck = u.got; notify('ACK ' + u.got); }
-    if (u.got >= u.size) {
-      const all = new Uint8Array(u.got); let o = 0;
-      for (const p of u.parts) { all.set(p, o); o += p.length; }
-      state.up = null;
-      if ((state.crc || window.EyeAnim.crc32)(all) !== u.crc) return notify('ERR upload crc mismatch');
-      state.files[u.name] = all; state.uploads.push({ name: u.name, bytes: all });
-      notify('ACK ' + u.got);
-      notify('EVT upload=ok name=' + u.name + ' bytes=' + u.got);
     }
   }
 
@@ -103,12 +85,10 @@
     startNotifications: async () => tx,
     addEventListener: (ev, f) => { if (ev === 'characteristicvaluechanged') txListeners.push(f); }
   };
-  const up = { writeValueWithoutResponse: async d => onUpData(asBytes(d)) };
   const service = {
     getCharacteristic: async u => {
       if (u === RX) return rx;
       if (u === TX) return tx;
-      if (u === UP && state.hasUpload) return up;
       throw new DOMException('No characteristic found', 'NotFoundError');
     }
   };
@@ -116,7 +96,7 @@
   const listeners = {};
   const device = {
     name: 'EyeBot-TEST',
-    gatt: { connected: false, connect: async () => { device.gatt.connected = true; state.authed = false; rxBuf = ''; state.up = null; return server; }, disconnect() { device.gatt.connected = false; (listeners.gattserverdisconnected || []).forEach(f => f()); } },
+    gatt: { connected: false, connect: async () => { device.gatt.connected = true; state.authed = false; state.connects++; rxBuf = ''; return server; }, disconnect() { device.gatt.connected = false; (listeners.gattserverdisconnected || []).forEach(f => f()); } },
     addEventListener: (ev, f) => { (listeners[ev] = listeners[ev] || []).push(f); }
   };
   Object.defineProperty(navigator, 'bluetooth', { value: { requestDevice: async () => device }, configurable: true });

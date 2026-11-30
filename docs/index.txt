@@ -19,9 +19,6 @@ spinner
 star_eyes
 surprised
 suspicious
-test28
-test338
-test96
 tired
 wifi_connect
 wink

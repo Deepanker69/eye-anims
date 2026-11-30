@@ -117,8 +117,7 @@ check("board answers over the cable", bool(s))
 check("running the cable-flashed 0.4.0", s.get("v") == "0.4.0", s.get("v"))
 slot0 = s.get("part")
 check("auto-update is off for the test", s.get("autoupdate") == "0", s.get("autoupdate"))
-pin = (d.ask("PIN", "PIN ", 5) or "").split(" ")[-1]
-check("PIN readable over the cable", pin.isdigit(), pin)
+phones = s.get("phones")
 
 # ---------------------------------------------------------------- check only
 r = d.ask("UPDATE CHECK", "UPDATE current=", 40)
@@ -165,9 +164,7 @@ check("running from the other slot", s.get("part") not in (None, slot0), f"{slot
 check("new firmware waits for confirmation (pending)", s.get("ota") == "pending", s.get("ota"))
 check("settings survived (auto-update still off)", s.get("autoupdate") == "0")
 check("Wi-Fi came back by itself", s.get("wifi") == "1" or bool(d.wait("EVT wifi=ok", 0, 30)))
-pin2 = (d.ask("PIN", "PIN ", 5) or "").split(" ")[-1]
-check("PIN survived the update", pin2 == pin, f"{pin} -> {pin2}")
-check("stored animations survived", bool(d.ask("FILES", "FILES total=", 5)))
+check("paired phones survived the update", s.get("phones") == phones, f"{phones} -> {s.get('phones')}")
 check("firmware confirms itself after 20 s (EVT ota=validated)", bool(d.wait("EVT ota=validated", 0, 45)))
 s = d.status()
 check("state is now valid", s.get("ota") == "valid", s.get("ota"))

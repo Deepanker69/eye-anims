@@ -103,7 +103,7 @@ check("STATUS reports sleep mode", st.get("mode") == "sleep" and st.get("asleep"
 time.sleep(8)
 st = d.status()
 check("stays asleep with no interaction (still polling)", st.get("mode") == "sleep", st.get("mode"))
-for c in ("PING", "LIST", "FILES", "TIME", "HELP"):
+for c in ("PING", "LIST", "GAMES", "TIME", "HELP"):
     d.send(c); time.sleep(0.3)
 check("passive commands do not wake it", d.status().get("mode") == "sleep")
 
@@ -143,13 +143,6 @@ st = d.status()
 check("a game is not interrupted by the sleep timer", st.get("mode") == "game:dino", st.get("mode"))
 d.send("EXIT"); time.sleep(2)
 
-# ---- cycle mode: sleeps, wakes back into the cycle ----
-d.cmd("AUTO"); time.sleep(8)
-check("sleeps while cycling animations", d.status().get("mode") == "sleep")
-d.send("TAP"); time.sleep(2.5)
-st = d.status()
-check("wakes back into cycling animations", st.get("mode", "").startswith("anim:"), st.get("mode"))
-d.cmd("EYES")
 
 # ---- never ----
 check("SET sleep 0 (never)", bool(d.cmd("SET sleep 0", "OK sleep 0")))

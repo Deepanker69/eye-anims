@@ -42,7 +42,7 @@ for n in files:
         continue
     check(f"{n}: frame count sensible (1..400)", 1 <= len(frames) <= 400, len(frames))
     check(f"{n}: delay sensible (30..2000 ms)", 30 <= delay <= 2000, delay)
-    check(f"{n}: small enough to download quickly (<= 60 KB)", len(blob) <= 60 * 1024 or n in ("test338",), len(blob))
+    check(f"{n}: small enough to download quickly (<= 60 KB)", len(blob) <= 60 * 1024, len(blob))
     lit = [sum(bin(b).count("1") for b in f) for f in frames]
     check(f"{n}: not blank", max(lit) > 40, max(lit))
     if not n.startswith("test"):   # test* = your own imported animations, which may use full-white flash frames

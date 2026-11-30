@@ -1,0 +1,67 @@
+# Every push / pull request: the offline test suites, the web app in a headless browser, and a firmware build with a
+# size gate. Nothing here needs the robot, Wi-Fi secrets or the signing key (releases are signed on the owner's PC).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Python packages
+        run: pip install pillow==11.0.0
+      - name: EyeScript compiler + VM (offline)
+        run: python tests/test_eyescript.py
+      - name: Game library is up to date
+        run: python tools/build_games.py --check
+      - name: Animation library quality gate
+        run: python tests/test_pack.py
+      - name: App protocol
+        run: node tests/test_protocol.js
+      - name: Animation codec (JS) + cross-check with Python
+        run: |
+          node tests/test_anim.js
+          python tests/test_anim_crosscheck.py
+      - name: Web app against a simulated robot (headless Chrome)
+        run: python tests/test_app_integration.py
+
+  firmware:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Cache Arduino core + libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-3.0.7-libs-v1
+      - name: ESP32 core 3.0.7 and libraries (same versions as the owner's PC)
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.0.7
+          arduino-cli lib install "Adafruit GFX Library@2.0.0" "Adafruit SSD1306@2.5.18" "Adafruit BusIO@1.17.4" "ArduinoJson@7.4.3" "NimBLE-Arduino@2.6.0"
+      - name: Build
+        run: arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=min_spiffs" --build-path build firmware/eye_hub
+      - name: Size gate (fits the OTA slot with 64 KB to spare)
+        run: python3 tools/fw_size_check.py build/eye_hub.ino.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eye_hub-${{ github.sha }}
+          path: build/eye_hub.ino.bin
+          retention-days: 14
