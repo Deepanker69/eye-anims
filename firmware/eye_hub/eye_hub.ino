@@ -26,6 +26,8 @@
 #include <Adafruit_SSD1306.h>
 #include "config.h"
 #include "escript.h"
+#include "face_eyes.h"   // the default eyes (EyeScript, built from faces/eyes.es by tools/build_games.py)
+#include "ui.h"
 
 #define SCREEN_W 128
 #define SCREEN_H 64
@@ -88,6 +90,14 @@ uint8_t *scriptBuf = nullptr;          // serial-only test upload: SCRIPT BEGIN 
 size_t scriptSize = 0, scriptGot = 0;
 bool reqScriptTest = false;
 int scriptTestFrames = 0, scriptTestTap = 0;
+
+// ---- built-in face ("eyes"): the default, runs on the board with the same VM, needs no Wi-Fi ----
+EsVm faceVm;
+bool faceReady = false, faceStarted = false;
+String loadingWhat = "";           // optional line on the loading screen (a game title, never a file name)
+bool dlAnimate = false;            // download() keeps the loading screen animated while waiting
+bool wifiTried = false, wifiUp = false;
+uint32_t lastWifiTry = 0, lastIndexTry = 0;
 
 // ---- over-the-air updates (signed) ----
 String reqOta = "";                 // manifest path to check / apply, set by commands or the auto-updater
@@ -240,11 +250,13 @@ void loadSettings() {
 }
 
 String defaultName() {
+  // the built-in eyes, unless the owner picked an animation with DEFAULT <name>
   String d = prefs.getString("def", "");
   for (int i = 0; i < nameCount; i++) if (names[i] == d) return d;
-  for (int i = 0; i < nameCount; i++) if (names[i] == "test96") return names[i];
-  return nameCount ? names[0] : String("-");
+  return String("eyes");
 }
+
+bool isEyes(const String &n) { return n.equalsIgnoreCase("eyes"); }
 
 void sendStatus() {
   String s = "STATUS v=" FW_VERSION;
@@ -400,12 +412,13 @@ void handleCommand(String line, bool fromBle) {
   else if (cmd == "HELP") say("CMDS: PING STATUS LIST AUTH <pin> LOCK PIN <new> PLAY <name> EYES AUTO NEXT UPDATE [CHECK] UP <name> <size> <crc> UPABORT FILES DELETE <name> SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name> DEFAULT [name] SET <brightness 0-255|flip 0-1|loops 1-10|autoupdate 0-1|sleep 0-3600> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD (serial: SCRIPT BEGIN|DATA|RUN)");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
-    String s = "LIST ";
-    for (int i = 0; i < nameCount; i++) { if (i) s += ","; s += names[i]; }
+    String s = "LIST eyes";   // the built-in face first, then cloud + board animations
+    for (int i = 0; i < nameCount; i++) if (!isEyes(names[i])) { s += ","; s += names[i]; }
     say(s);
   } else if (cmd == "PLAY") {
     bool found = false;
-    for (int i = 0; i < nameCount; i++)
+    if (isEyes(arg)) { reqAnim = "eyes"; found = true; }
+    for (int i = 0; i < nameCount && !found; i++)
       if (names[i].equalsIgnoreCase(arg)) { reqAnim = names[i]; found = true; break; }
     say(found ? "OK play " + reqAnim : "ERR no such animation (is Wi-Fi up?)");
   } else if (cmd == "SET") {
@@ -443,7 +456,8 @@ void handleCommand(String line, bool fromBle) {
   else if (cmd == "DEFAULT") {
     String n = arg.length() ? arg : playingName;
     bool found = false;
-    for (int i = 0; i < nameCount; i++)
+    if (isEyes(n)) { prefs.putString("def", "eyes"); found = true; n = "eyes"; }
+    for (int i = 0; i < nameCount && !found; i++)
       if (names[i].equalsIgnoreCase(n)) { prefs.putString("def", names[i]); found = true; n = names[i]; break; }
     say(found ? "OK default " + n : "ERR no such animation");
   } else if (cmd == "AUTO") { reqAuto = true; say("OK auto"); }
@@ -588,7 +602,7 @@ void waitService(uint32_t ms) {
 bool connectWiFi() {
   String ssid = prefs.getString("ssid", ""), pass = prefs.getString("pass", "");
   modeStr = "wifi";
-  showLines("Connecting WiFi...", ssid.c_str());
+  connectingFrame(ssid);
   WiFi.mode(WIFI_STA);
   WiFi.setTxPower(WIFI_POWER_8_5dBm);  // many C3 Super Minis fail to join at full power
   WiFi.begin(ssid.c_str(), pass.c_str());
@@ -596,14 +610,16 @@ bool connectWiFi() {
   while (WiFi.status() != WL_CONNECTED) {
     if (interrupted()) return false;
     if (millis() - t0 > 20000) {
-      showLines("WiFi failed", "Check name/password", "Fix it in the app");
+      sadScreen("WiFi didn't work :(", "check it in the app");
       say("EVT wifi=fail");
       WiFi.disconnect();
-      waitService(6000);
+      waitService(4000);
       return false;
     }
-    delay(100);
+    connectingFrame(ssid);
+    delay(60);
   }
+  wifiUp = true;
   say("EVT wifi=ok ip=" + WiFi.localIP().toString());
   startTime();
   return true;
@@ -646,6 +662,7 @@ uint8_t *download(const String &url, size_t &len) {
       if (millis() - lastData > 10000) break;
       delay(2);
     }
+    if (dlAnimate) loadingFrame();
   }
   http.end();
   buf[len] = 0;
@@ -1256,7 +1273,6 @@ bool decodeFrame(ByteSrc &s) {
 void playAnim(const String &name, int loops) {
   modeStr = "anim:" + name;
   playingName = name;
-  showLines("Loading...", name.c_str());
   ByteSrc src;
   uint8_t *data = nullptr;
   uint8_t hdr[8];
@@ -1266,17 +1282,21 @@ void playAnim(const String &name, int loops) {
   if (local) {
     src.f = LittleFS.open(lpath, "r");
     src.isFile = true;
-    if (!src.f || src.f.read(hdr, 8) != 8) { src.f.close(); showLines("Bad file", name.c_str()); waitService(1500); return; }
+    if (!src.f || src.f.read(hdr, 8) != 8) { src.f.close(); sadScreen("Oops!", "that one is broken"); waitService(1500); return; }
   } else {
     size_t len;
+    loadingWhat = "";                // the screen never shows file names
+    loadingFrame();
+    dlAnimate = true;
     data = download(String(BASE_URL) + "anims/" + name + ".anim", len);
-    if (!data) { showLines("Download failed", name.c_str()); waitService(1500); return; }
-    if (len < 8) { free(data); showLines("Bad file", name.c_str()); waitService(1500); return; }
+    dlAnimate = false;
+    if (!data) { sadScreen("Oops!", "couldn't load that"); waitService(1500); return; }
+    if (len < 8) { free(data); sadScreen("Oops!", "that one is broken"); waitService(1500); return; }
     memcpy(hdr, data, 8);
     src.mem = data; src.len = len;
   }
   auto cleanup = [&]() { if (data) free(data); if (src.isFile) src.f.close(); playingLocalName = ""; };
-  if (memcmp(hdr, "ANIM", 4) != 0) { cleanup(); showLines("Bad file", name.c_str()); waitService(1500); return; }
+  if (memcmp(hdr, "ANIM", 4) != 0) { cleanup(); sadScreen("Oops!", "that one is broken"); waitService(1500); return; }
   if (local) playingLocalName = name;
   uint16_t frames = hdr[4] | (hdr[5] << 8);
   uint16_t delayMs = hdr[6] | (hdr[7] << 8);
@@ -1312,20 +1332,15 @@ bool gameQuit() {
 
 // Game-over screen. Returns true to play again, false to leave the game.
 bool gameOver(const char *title, uint32_t score, uint32_t best, bool isNewBest) {
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  centerText(title, 4, 1);
-  char b[32];
-  snprintf(b, sizeof b, "Score %lu", (unsigned long)score);
-  centerText(b, 20, 2);
-  snprintf(b, sizeof b, isNewBest ? "NEW BEST %lu!" : "Best %lu", (unsigned long)best);
-  centerText(b, 42, 1);
-  display.setTextSize(1);
-  centerText("tap=again hold=quit", 54, 1);
-  display.display();
   say("EVT game_over score=" + String(score) + " best=" + String(best));
-  uint32_t t0 = millis();
+  if (isNewBest && score > 0) {                     // celebrate: the screen flashes
+    drawGameOver(title, score, best, true, 0);
+    for (int i = 0; i < 3; i++) { display.invertDisplay(true); delay(90); display.invertDisplay(false); delay(90); }
+  }
+  service(); touchUpdate();                         // taps made during the flash must not count as "again"
+  uint32_t t0 = millis();                           // the 0.6 s "ignore input" window starts once the screen is up
   evPress = evTap = evHold = evLong = false;
+  uint32_t lastDraw = 0;
   while (true) {
     service(); touchUpdate();
     if (reqExit || pendingRequest()) return false;
@@ -1333,6 +1348,7 @@ bool gameOver(const char *title, uint32_t score, uint32_t best, bool isNewBest) 
     if (millis() - t0 > 600 && take(evHold)) return false;   // hold = back to eyes
     if (millis() - t0 > 600) { if (take(evTap)) { evPress = false; return true; } }
     else { evTap = false; evHold = false; }
+    if (millis() - lastDraw > 60) { lastDraw = millis(); drawGameOver(title, score, best, isNewBest && score > 0, millis() - t0); }
     delay(20);
   }
 }
@@ -1347,19 +1363,7 @@ void gameFlappy() {
     bool passed[3];
     for (int i = 0; i < 3; i++) { px[i] = 140 + i * SPACING; gy[i] = random(8, SCREEN_H - GAP - 8); passed[i] = false; }
     uint32_t score = 0;
-    bool started = false;
-    // start screen
-    display.clearDisplay();
-    centerText("FLAPPY", 10, 2);
-    centerText("tap to flap", 36, 1);
-    centerText("hold 2s = quit", 48, 1);
-    display.display();
-    evPress = evTap = evHold = evLong = false;
-    while (!started) {
-      if (gameQuit()) return;
-      if (take(evPress)) started = true;
-      delay(20);
-    }
+    if (!gameStartScreen("FLAPPY", IC_FLAPPY)) return;
     evTap = false;
     vy = -3.0;
     bool dead = false;
@@ -1410,18 +1414,7 @@ void gameDino() {
     ob[1] = {140 + 80, 8, 10};
     float speed = 3.0;
     uint32_t frame = 0, score = 0;
-    bool started = false;
-    display.clearDisplay();
-    centerText("DINO RUN", 10, 2);
-    centerText("tap to jump", 36, 1);
-    centerText("hold 2s = quit", 48, 1);
-    display.display();
-    evPress = evTap = evHold = evLong = false;
-    while (!started) {
-      if (gameQuit()) return;
-      if (take(evPress)) started = true;
-      delay(20);
-    }
+    if (!gameStartScreen("DINO RUN", IC_DINO)) return;
     evTap = false;
     bool dead = false;
     while (!dead) {
@@ -1649,18 +1642,7 @@ void playScript(EsVm &vm, const String &id) {
   upper.toUpperCase();
   bool again = true;
   while (again) {
-    display.clearDisplay();
-    centerText(vm.title, 10, strlen(vm.title) <= 10 ? 2 : 1);
-    centerText("tap to start", 36, 1);
-    centerText("hold 2s = quit", 48, 1);
-    display.display();
-    evPress = evTap = evHold = evLong = false;
-    bool started = false;
-    while (!started) {
-      if (gameQuit()) return;
-      if (take(evPress)) started = true;
-      delay(20);
-    }
+    if (!gameStartScreen(vm.title, IC_CLOUDGAME)) return;
     evTap = false;
     gHost.t0 = millis();
     gHost.tap = gHost.down = false;
@@ -1694,18 +1676,21 @@ void runCloudGame(int i) {
   modeStr = "game:" + g.id;
   say("EVT mode=" + modeStr);
   if (WiFi.status() != WL_CONNECTED) {
-    showLines("No Wi-Fi", g.title.c_str(), "This game downloads", "when you play it");
+    sadScreen("No WiFi :(", "this game lives online");
     waitService(2500);
     return;
   }
-  showLines("Loading game...", g.title.c_str(), "", "(needs Wi-Fi)");
+  loadingWhat = g.title;
+  loadingFrame();
+  dlAnimate = true;
   size_t len = 0;
   uint8_t *buf = download(String(BASE_URL) + "games/" + g.file, len);
-  if (!buf) { say("ERR game download failed"); showLines("Download failed", g.title.c_str(), "check Wi-Fi"); waitService(2000); return; }
+  dlAnimate = false;
+  if (!buf) { say("ERR game download failed"); sadScreen("Oops!", "couldn't download it"); waitService(2000); return; }
   if (len != g.size || !sha256Matches(buf, len, g.sha)) {
     free(buf);
     say("ERR game file damaged (size/hash)");
-    showLines("Game file damaged", g.title.c_str(), "try again later");
+    sadScreen("Oops!", "game file is damaged");
     waitService(2000);
     return;
   }
@@ -1800,61 +1785,55 @@ void runGame(int g) {
 }
 
 // ---------- menu ----------
-// Hold the sensor to open. Tap = next item, hold = choose. Closes itself after 8 s.
-// tags (optional): short text shown at the right end of a row, e.g. "WiFi" for games that download when played.
-void drawMenu(const char *header, int sel, const char *const *items, const char *const *tags, int n) {
-  display.clearDisplay();
-  display.setTextSize(1);
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextWrap(false);
-  display.setCursor(0, 0);
-  display.print(header);
-  const int rows = 5;
-  int top = sel - 2;
-  if (top > n - rows) top = n - rows;
-  if (top < 0) top = 0;
-  for (int r = 0; r < rows && top + r < n; r++) {
-    int i = top + r;
-    const char *tag = (tags && tags[i]) ? tags[i] : nullptr;
-    int maxChars = 19 - (tag ? (int)strlen(tag) + 1 : 0);
-    display.setCursor(0, 12 + r * 10);
-    display.print(i == sel ? "> " : "  ");
-    for (int k = 0; items[i][k] && k < maxChars; k++) display.print(items[i][k]);
-    if (tag) { display.setCursor(SCREEN_W - 6 * strlen(tag), 12 + r * 10); display.print(tag); }
-  }
-  display.setTextWrap(true);
-  display.display();
-}
-
-// Shows a list; returns the chosen index, or -1 if it timed out or a command took over.
-int runList(const char *header, const char *const *items, const char *const *tags, int n) {
+// Hold the sensor to open. A carousel with one big icon at a time: tap = next (slides in), hold = choose
+// (a bar fills up while you hold). Closes itself after 8 s without a touch.
+// Returns the chosen index, or -1 if it timed out or a command took over. Emits EVT menu= / menu_pick=.
+int runCarousel(const char *title, const char *const *labels, const int *icons, const bool *wifi, int n) {
   int sel = 0;
-  drawMenu(header, sel, items, tags, n);
   evPress = evTap = evHold = evLong = false;
-  uint32_t last = millis();
+  uint32_t opened = millis(), last = millis(), lastDraw = 0;
   while (millis() - last < 8000) {
     service();
     touchUpdate();
     evPress = false; evLong = false;
     if (pendingRequest()) return -1;
-    if (take(evTap)) { sel = (sel + 1) % n; drawMenu(header, sel, items, tags, n); last = millis(); say("EVT menu=" + String(sel)); }
-    if (take(evHold)) { say("EVT menu_pick=" + String(sel)); return sel; }
-    delay(15);
+    if (take(evTap)) {
+      sel = (sel + 1) % n;
+      last = millis();
+      say("EVT menu=" + String(sel));
+      for (int off = 54; off > 0; off -= 18) drawCarousel(title, sel, n, labels, icons, wifi, off, 0);   // slide
+    }
+    if (take(evHold)) {
+      say("EVT menu_pick=" + String(sel));
+      display.invertDisplay(true); delay(90); display.invertDisplay(false);   // "click!"
+      return sel;
+    }
+    if (tDown) last = millis();
+    if (millis() - lastDraw >= 30) {
+      lastDraw = millis();
+      int press = 0;
+      if (tDown && !holdFired) press = (int)((millis() - tDownAt) * 100 / HOLD_MS);
+      else if (millis() - opened < 2500) press = -1;      // hint for the first moments
+      drawCarousel(title, sel, n, labels, icons, wifi, 0, press);
+    }
+    delay(10);
   }
   return -1;
 }
 
 // Built-in games first (always work, no Wi-Fi), then the cloud games (downloaded when picked).
 void runGamesMenu() {
-  const char *items[2 + MAX_CLOUD_GAMES + 1], *tags[2 + MAX_CLOUD_GAMES + 1];
+  const char *labels[2 + MAX_CLOUD_GAMES + 1];
+  int icons[2 + MAX_CLOUD_GAMES + 1];
+  bool wifi[2 + MAX_CLOUD_GAMES + 1];
   int n = 0;
-  items[n] = "Flappy"; tags[n++] = nullptr;
-  items[n] = "Dino run"; tags[n++] = nullptr;
-  for (int i = 0; i < cloudGameCount; i++) { items[n] = cloudGames[i].title.c_str(); tags[n++] = "WiFi"; }
-  items[n] = "< Back"; tags[n++] = nullptr;
+  labels[n] = "Flappy"; icons[n] = IC_FLAPPY; wifi[n++] = false;
+  labels[n] = "Dino Run"; icons[n] = IC_DINO; wifi[n++] = false;
+  for (int i = 0; i < cloudGameCount; i++) { labels[n] = cloudGames[i].title.c_str(); icons[n] = IC_CLOUDGAME; wifi[n++] = true; }
+  labels[n] = "Back"; icons[n] = IC_BACK; wifi[n++] = false;
   modeStr = "menu:games";
   say("EVT mode=menu:games");
-  int pick = runList("GAMES tap=next hold=OK", items, tags, n);
+  int pick = runCarousel("GAMES", labels, icons, wifi, n);
   modeStr = "anim";
   if (pick == 0) reqGame = 1;
   else if (pick == 1) reqGame = 2;
@@ -1863,15 +1842,16 @@ void runGamesMenu() {
 
 void showInfo() {
   String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("no WiFi");
-  showLines("EyeBot " FW_VERSION, bleName.c_str(), (String("PIN: ") + pinCode).c_str(), ip.c_str());
+  infoScreen(FW_VERSION, bleName.c_str(), pinCode.c_str(), ip.c_str());
   waitService(6000);
 }
 
 void runMenu() {
-  static const char *const items[] = {"Eyes (default)", "All animations", "Clock", "Weather", "Games", "Info"};
+  static const char *const labels[] = {"Eyes", "Animations", "Clock", "Weather", "Games", "Info"};
+  static const int icons[] = {IC_EYES, IC_ANIMS, IC_CLOCK, IC_WEATHER, IC_GAMES, IC_INFO};
   modeStr = "menu";
   say("EVT mode=menu");
-  int sel = runList("MENU  tap=next hold=OK", items, nullptr, 6);
+  int sel = runCarousel("MENU", labels, icons, nullptr, 6);
   modeStr = "anim";   // timed out / a command took over: keep whatever was playing
   switch (sel) {
     case 0: cycleAll = false; holdName = ""; widgetMode = 0; break;
@@ -1979,6 +1959,7 @@ bool handleRequests() {
   }
   if (reqWifi) {
     reqWifi = false;
+    wifiTried = false; wifiUp = false; lastIndexTry = 0;
     WiFi.disconnect();
     nameCount = 0; currentIdx = -1; holdName = "";
     setupDrawn = false;
@@ -1993,6 +1974,49 @@ bool handleRequests() {
   if (reqAuto) { holdName = ""; cycleAll = true; reqAuto = false; widgetMode = 0; }
   if (reqNext) { holdName = ""; cycleAll = true; reqNext = false; widgetMode = 0; }
   return false;
+}
+
+// The built-in face: runs faces/eyes.es on the VM. A tap goes to the face (it gets happy; 3 quick taps = love),
+// unless all animations are cycling (then a tap = next). Hold = menu. maxMs > 0: come back after that long.
+// The face keeps its state between calls, so coming back here does not make it jump.
+void runEyes(uint32_t maxMs) {
+  if (!faceReady) {
+    uint8_t rc = esLoad(faceVm, FACE_EYES, sizeof FACE_EYES);
+    if (rc != ES_OK) { say("ERR face " + String(esErrName(rc))); sadScreen("Face error", esErrName(rc)); waitService(3000); return; }
+    faceReady = true;
+    faceVm.rng = esp_random() | 1;
+  }
+  if (modeStr != "anim:eyes") say("EVT playing=eyes frames=0 src=board");
+  modeStr = "anim:eyes";
+  playingName = "eyes";
+  playingLocalName = "";
+  if (!faceStarted) {
+    gHost.t0 = millis();
+    if (esStart(faceVm) == ES_ERROR) { say("ERR face " + String(esErrName(faceVm.err))); waitService(3000); return; }
+    faceStarted = true;
+  }
+  uint32_t start = millis(), frameMs = 1000 / faceVm.fps;
+  while (true) {
+    uint32_t t0 = millis();
+    service();
+    touchUpdate();
+    if (millis() - wakeAt < 1200) evPress = evTap = evHold = evLong = false;   // the touch that woke it does nothing else
+    bool tapped = !cycleAll && take(evTap);
+    navTouch();
+    if (pendingRequest()) break;
+    gHost.tap = tapped;
+    gHost.down = tDown && !holdFired;
+    if (esUpdate(faceVm) == ES_ERROR) {
+      say("EVT face_error=" + String(esErrName(faceVm.err)) + " pc=" + String(faceVm.errPc));
+      faceStarted = false;
+      waitService(1000);
+      break;
+    }
+    display.display();
+    if (maxMs && millis() - start >= maxMs) break;
+    long wait = (long)frameMs - (long)(millis() - t0);
+    if (wait > 0) delay(wait);
+  }
 }
 
 void setup() {
@@ -2016,6 +2040,11 @@ void setup() {
     }
     root.close();
   }
+  // 0.8.0: the built-in eyes replace "test96" as the default (test96 was only the old fallback)
+  if (!prefs.getBool("mig08", false)) {
+    if (prefs.getString("def", "") == "test96") prefs.remove("def");
+    prefs.putBool("mig08", true);
+  }
   loadSettings();
   applySettings();
   lastActivity = millis();
@@ -2026,9 +2055,8 @@ void setup() {
   pinCode = prefs.getString("pin", "");
   if (!pinCode.length()) { pinCode = String(random(100000, 1000000)); prefs.putString("pin", pinCode); }
   startBLE();
-  showLines("EyeBot " FW_VERSION, bleName.c_str(), (String("PIN: ") + pinCode).c_str());
   Serial.println("EyeBot " FW_VERSION " ready, BLE name " + bleName);
-  delay(3000);
+  bootAnimation(FW_VERSION, (String("PIN ") + pinCode).c_str());
 }
 
 void loop() {
@@ -2037,40 +2065,48 @@ void loop() {
 
   if (!haveCreds()) {
     modeStr = "setup";
-    static bool shownAuthed = false;
-    if (!setupDrawn || shownAuthed != bleAuthed) {
-      shownAuthed = bleAuthed;
-      if (bleAuthed) showLines("WiFi not set up", "App unlocked!", "Enter your WiFi in", "the app");
-      else showLines("WiFi not set up", "Open the EyeBot app", bleName.c_str(), (String("PIN ") + pinCode).c_str());
-      setupDrawn = true;
-    }
+    setupScreen(bleName.c_str(), pinCode.c_str(), bleAuthed);
     waitService(100);
     return;
   }
-  setupDrawn = false;
 
-  if (WiFi.status() != WL_CONNECTED) {
-    connectWiFi();
-    return;
-  }
   if (widgetMode) {
     runWidget();
     return;
   }
-  if (nameCount == 0) {
-    showLines("Loading list...");
-    if (!loadIndex()) {
-      showLines("No index found", "check BASE_URL");
-      waitService(4000);
-    } else if (!gamesLoaded) loadGames();   // a missing game list is not fatal: built-in games still work
+  if (WiFi.status() != WL_CONNECTED) {
+    wifiUp = false;
+    if (!wifiTried) {                       // first try: show the connecting screen
+      wifiTried = true;
+      lastWifiTry = millis();
+      if (connectWiFi()) return;
+    } else if (millis() - lastWifiTry > 30000) {   // later: retry quietly in the background
+      lastWifiTry = millis();
+      String ssid = prefs.getString("ssid", ""), pass = prefs.getString("pass", "");
+      WiFi.disconnect();
+      WiFi.begin(ssid.c_str(), pass.c_str());
+    }
+    runEyes(5000);                          // offline the eyes still live; come back to check the Wi-Fi
     return;
   }
-  if (holdName.length()) {
-    playAnim(holdName, 0);
-  } else if (cycleAll) {
-    currentIdx = (currentIdx + 1) % nameCount;
-    playAnim(names[currentIdx], loopsPerAnim);
-  } else {
-    playAnim(defaultName(), 0);   // default: the eye animation, looping
+  if (!wifiUp) {                            // reconnected in the background
+    wifiUp = true;
+    say("EVT wifi=ok ip=" + WiFi.localIP().toString());
+    startTime();
   }
+  if (nameCount == 0 && (lastIndexTry == 0 || millis() - lastIndexTry > 30000)) {
+    lastIndexTry = millis();
+    loadingWhat = "";
+    loadingFrame();
+    dlAnimate = true;
+    if (loadIndex() && !gamesLoaded) loadGames();   // a missing game list is not fatal: built-in games still work
+    dlAnimate = false;
+    return;
+  }
+  String target;
+  if (holdName.length()) target = holdName;
+  else if (cycleAll && nameCount > 0) { currentIdx = (currentIdx + 1) % nameCount; target = names[currentIdx]; }
+  else target = defaultName();
+  if (isEyes(target) || nameCount == 0) runEyes(nameCount == 0 ? 10000 : 0);
+  else playAnim(target, (cycleAll && !holdName.length()) ? loopsPerAnim : 0);
 }

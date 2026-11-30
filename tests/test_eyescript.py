@@ -168,6 +168,42 @@ for i in range(3000):
 check("fuzz: 3000 damaged files never crash the loader or the VM", not crashes, crashes[:3])
 check("fuzz: some damaged-but-valid files were exercised", accepted > 50, accepted)
 
+# ---- built-in faces (faces/*.es -> firmware/eye_hub/face_<id>.h): must never error, stay cheap, and react to taps
+for src in sorted((ROOT / "faces").glob("*.es")):
+    fid = src.stem
+    data = es.compile_source(src.read_text(), fid)
+    hdr = ROOT / "firmware" / "eye_hub" / f"face_{fid}.h"
+    check(f"face {fid}: firmware header exists", hdr.exists())
+    if hdr.exists():
+        nums = [int(x, 16) for x in __import__("re").findall(r"0x([0-9a-f]{2})", hdr.read_text())]
+        check(f"face {fid}: firmware header matches the source (run tools/build_games.py)", bytes(nums) == data)
+    vm = es.VM(data)
+    vm.rng = 3
+    st, worst, frames_lit = vm.start(), 0, 0
+    r = random.Random(fid)
+    try:
+        for fr in range(20000):                       # ~11 minutes of life with random touches
+            st = vm.step(int(r.random() < 0.01), int(r.random() < 0.02))
+            worst = max(worst, vm.last_steps)
+            frames_lit += any(vm.screen.px)
+        check(f"face {fid}: 20000 frames without errors", st == "done", st)
+        check(f"face {fid}: never calls gameover", st != "gameover")
+        check(f"face {fid}: something is drawn in almost every frame", frames_lit > 19000, frames_lit)
+        check(f"face {fid}: worst frame < 2% of the budget", worst < es.BUDGET * 0.02, worst)
+    except es.EsError as e:
+        check(f"face {fid}: 20000 frames without errors", False, str(e))
+c = es.Compiler((ROOT / "faces" / "eyes.es").read_text(), "eyes")
+eyes = c.compile()
+vm = es.VM(eyes)
+vm.start()
+for f in range(30):
+    vm.step()
+for f in (0, 6, 12, 18):                              # 4 quick taps: love, and more taps keep the hearts
+    vm.step(1, 0)
+    for _ in range(5):
+        vm.step()
+check("eyes: 3+ quick taps show the hearts (LOVE mood)", vm.g[c.globals["mood"]] == 5, vm.g[c.globals["mood"]])
+
 # ---- the published games and the catalog (docs/games)
 gdir = ROOT / "docs" / "games"
 idx_path = gdir / "index.json"

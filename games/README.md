@@ -111,3 +111,11 @@ rejected before it runs (size + SHA-256 from the catalog, CRC, and a full check 
 | `tools/glcdfont.bin` | the robot's 5x7 font (from Adafruit GFX, BSD licence), read from the board by the device test |
 | `firmware/eye_hub/escript.h/.cpp` | the VM on the robot |
 | `docs/games/index.json` | catalog the robot reads: id, title, file, size, sha256, format, minimum firmware |
+
+## Built-in faces
+
+`faces/*.es` are written in the same language but are **built into the firmware** so they work without Wi-Fi.
+`faces/eyes.es` is the robot's default face: rounded eyes that blink, look around, change mood (happy, curious,
+sleepy, grumpy), get happy on a tap, show hearts after 3 quick taps and go wide while the sensor is held.
+A face never calls `gameover()`; `tap()` / `down()` come from the touch sensor. After changing a face run
+`python tools/build_games.py` (regenerates `firmware/eye_hub/face_<id>.h`) and rebuild the firmware.
