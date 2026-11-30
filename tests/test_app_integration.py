@@ -41,9 +41,13 @@ DRIVER = r"""
     ok('removed features are gone (uploads, cycle, default, loops)', !$('upSend') && !$('btnAuto') && !$('btnNext') && !$('btnDefault') && !$('loops'));
     ok('developer log hidden by default', $('devCard').hidden === true);
 
+    // opened from the robot's QR code (?qr): a big welcome "Connect" button
+    ok('QR link shows the welcome card', getComputedStyle($('welcome')).display === 'block');
+    ok('encrypted badge hidden before connecting', !$('lockChip').classList.contains('on'));
     // first connection: the robot asks for a touch, the "finger" taps, the phone is allowed
-    $('btnConnect').click();
+    $('btnWelcome').click();
     ok('connects to the device', await waitFor(() => $('chipText').textContent.startsWith('Connected')));
+    ok('welcome card goes away once connected', getComputedStyle($('welcome')).display === 'none');
     ok('app introduces itself with HELLO <token>', await waitFor(() => M.commands.some(c => /^HELLO [0-9a-f]{32}$/.test(c))), M.commands.join('|'));
     ok('"touch the robot" shown while it waits', await waitFor(() => $('pairBox').style.display === 'block'));
     ok('allowed after the touch', await waitFor(() => M.authed));
@@ -144,6 +148,19 @@ DRIVER = r"""
     M.touch = 'tap';
     $('btnPair').click();
     ok('"Ask again" + touch = allowed', await waitFor(() => M.authed && $('pairBox').style.display === 'none'));
+
+    // encrypted pairing: the number is shown in the app, the robot is tapped, the link is encrypted
+    (await navigator.bluetooth.requestDevice({})).gatt.disconnect();
+    await waitFor(() => $('chipText').textContent === 'Disconnected');
+    M.secure = true;
+    const seen = [];
+    const obs = new MutationObserver(() => seen.push($('pairPin').textContent + '|' + $('pairPin').hidden));
+    obs.observe($('pairBox'), { subtree: true, childList: true, characterData: true, attributes: true });
+    $('btnConnect').click();
+    ok('the number to compare is shown in the app', await waitFor(() => seen.some(x => x.startsWith('042 519|false'))), JSON.stringify(seen.slice(-3)));
+    ok('encrypted pairing unlocks', await waitFor(() => M.authed && $('pairBox').style.display === 'none'));
+    ok('"Encrypted" badge shown', await waitFor(() => $('lockChip').classList.contains('on')));
+    obs.disconnect();
   } catch (e) { ok('driver crashed', false, e && e.stack || e); }
   await fetch('/result', { method: 'POST', body: JSON.stringify(checks) });
 })();
@@ -191,7 +208,7 @@ port = srv.server_address[1]
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
     extra = ["--no-sandbox"] if os.name != "nt" else []
     proc = subprocess.Popen([browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", *extra,
-                             f"--user-data-dir={Path(td) / 'profile'}", f"http://127.0.0.1:{port}/"],
+                             f"--user-data-dir={Path(td) / 'profile'}", f"http://127.0.0.1:{port}/?qr"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ok = got.wait(120)
     if os.name == "nt":

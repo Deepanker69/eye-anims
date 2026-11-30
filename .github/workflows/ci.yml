@@ -21,11 +21,13 @@ jobs:
         with:
           node-version: "22"
       - name: Python packages
-        run: pip install pillow==11.0.0
+        run: pip install pillow==11.0.0 segno==1.6.1
       - name: EyeScript compiler + VM (offline)
         run: python tests/test_eyescript.py
       - name: Game library is up to date
         run: python tools/build_games.py --check
+      - name: QR code header is up to date
+        run: python tools/make_qr.py --check
       - name: Animation library quality gate
         run: python tests/test_pack.py
       - name: App protocol

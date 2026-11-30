@@ -107,6 +107,10 @@
   #pairBox { display:none; margin-top:12px; padding:14px; border-radius:16px; text-align:center; font-weight:800;
     background:color-mix(in srgb, var(--warn) 18%, transparent); border:2px dashed var(--warn); }
   #pairBox .big { font-size:2.4rem; display:block; animation:bop 1s ease-in-out infinite; }
+  #pairPin { display:block; font-size:2rem; letter-spacing:4px; margin:6px 0; }
+  #welcome { display:none; text-align:center; border-color:var(--ok); border-top-color:var(--ok); }
+  #welcome button { width:100%; min-height:70px; font-size:1.3rem; margin-top:10px; }
+  .lock { display:none; } .lock.on { display:inline-flex; border-color:var(--ok); }
   #log { height:150px; overflow:auto; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; color:var(--muted);
     background:var(--bg); border:2px solid var(--line); border-radius:14px; padding:10px; white-space:pre-wrap; }
   #log .tx { color:#7aa2ff; } #log .err { color:var(--bad); }
@@ -138,16 +142,24 @@
     This browser can't use Bluetooth. Open this page in <b>Chrome</b> on Android or desktop (or Edge). iPhone Safari doesn't support Web Bluetooth.
   </div>
 
+  <section class="card" id="welcome">
+    <h2 style="justify-content:center"><span class="ico">👋</span>Hi! Let's connect to your EyeBot</h2>
+    <div class="sub">Tap below and pick <b>EyeBot</b> in the list. Your phone may ask to pair and show a number: if the robot shows the same number, tap the robot.</div>
+    <button class="primary" id="btnWelcome">✨ Connect</button>
+  </section>
+
   <section class="card c-conn">
     <h2><span class="ico">🔗</span>Connection</h2>
     <div class="row">
       <span class="chip off" id="chip"><span class="dot"></span><span id="chipText">Disconnected</span></span>
       <button class="primary" id="btnConnect">✨ Connect to EyeBot</button>
       <button id="btnDisconnect" disabled>Disconnect</button>
+      <span class="chip lock" id="lockChip" title="The Bluetooth link to the robot is encrypted">🔒 Encrypted</span>
     </div>
-    <div id="pairBox" role="status"><span class="big">👆</span><span id="pairText">Touch the robot to allow this phone</span>
+    <div id="pairBox" role="status"><span class="big">👆</span><span id="pairPin" hidden></span><span id="pairText">Touch the robot to allow this phone</span>
       <div class="row" style="margin-top:10px"><button id="btnPair" hidden>🔁 Ask again</button></div></div>
-    <div class="sub" style="margin-top:8px">The first time, the robot asks “New phone?”: touch it once to allow this phone. After that it connects by itself.</div>
+    <div class="sub" style="margin-top:8px">The first time, your phone asks to pair and shows a number; the robot shows the same number: tap the robot (and “Pair” on the phone). After that it connects by itself, encrypted. Phones that can’t pair that way get “New phone?” on the robot instead: one tap allows them.</div>
+    <details class="sub" style="margin-top:6px"><summary>Can’t connect any more?</summary>If the robot was reset or you pressed “Forget all paired phones”, open your phone’s Bluetooth settings, choose <b>EyeBot</b> → <b>Forget</b>, then connect again here.</details>
     <div class="grid" id="statusGrid">
       <span>Wi-Fi</span><span id="sWifi">-</span>
       <span>Network</span><span id="sSsid">-</span>
@@ -331,9 +343,14 @@
     return t;
   }
   function hello() { pairUi(''); return send('HELLO ' + phoneToken(), true); }
-  function pairUi(state) {   // '' hidden, 'wait' = touch the robot, 'refused' = offer to ask again
+  // '' hidden, 'wait' = touch the robot, 'confirm' = compare the number, 'refused' = offer to ask again
+  function pairUi(state, pin) {
     $('pairBox').style.display = state ? 'block' : 'none';
-    $('pairText').textContent = state === 'refused' ? 'The robot didn\u2019t get a touch (or said no).' : 'Touch the robot to allow this phone';
+    $('pairPin').hidden = state !== 'confirm';
+    if (pin) $('pairPin').textContent = pin.slice(0, 3) + ' ' + pin.slice(3);
+    $('pairText').textContent = state === 'refused' ? 'The robot didn\u2019t get a touch (or said no).'
+      : state === 'confirm' ? 'Same number on the robot? Tap the robot (and \u201cPair\u201d if your phone asks).'
+      : 'Touch the robot to allow this phone';
     $('btnPair').hidden = state !== 'refused';
   }
   function onAuthed() {
@@ -349,6 +366,8 @@
     $('chipText').textContent = on ? 'Connected' + (name ? ' · ' + name : '') : 'Disconnected';
     $('btnConnect').disabled = on;
     $('btnDisconnect').disabled = !on;
+    if (on) $('welcome').style.display = 'none';
+    $('lockChip').classList.remove('on');
     for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     document.querySelectorAll('.cloudgame').forEach(b => { b.disabled = !on; });
@@ -397,6 +416,8 @@
       if (m.data.wifi === 'ok') { toast('Wi-Fi connected: ' + m.data.ip); confetti(120); }
       if (m.data.wifi === 'fail') toast('Wi-Fi failed. Check name and password.');
       if (m.data.pair === 'wait') { pairUi('wait'); toast('👆 Touch the robot to allow this phone'); }
+      if (m.data.pair === 'confirm') { pairUi('confirm', m.data.pin || ''); toast('🔢 Same number? Tap the robot'); }
+      if (m.data.secure === '1') $('lockChip').classList.add('on');
       if (m.data.pair === 'refused') pairUi('refused');
       if (m.data.pair === 'ok') confetti(120);
       if (m.data.night !== undefined) send('STATUS', true);
@@ -549,6 +570,8 @@
   function wire() {
     if (!navigator.bluetooth) { $('banner').style.display = 'block'; $('btnConnect').disabled = true; }
     $('btnConnect').onclick = connect;
+    $('btnWelcome').onclick = connect;
+    if (/[?&]qr\b/.test(location.search) && navigator.bluetooth) $('welcome').style.display = 'block';   // opened from the robot's QR code
     $('btnPair').onclick = hello;
     $('btnDisconnect').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
     $('btnWifi').onclick = () => {

@@ -98,6 +98,99 @@ def main():
     check("UNPAIR forgets every phone", d.status().get("phones") == "0")
     d.cmd("BLESIM BYE", "OK bye")
 
+    # ---------- encrypted pairing (numeric comparison), simulated phone ----------
+    if tuple(int(x) for x in st.get("v", "0.0.0").split(".")) >= (0, 10, 0):
+        time.sleep(10.5)            # the refusal above makes new requests wait 10 s
+        d.cmd("BLESIM BYE", "OK bye")
+        d.cmd("BLESIM CONNECT", "OK connect")
+        d.send("BLESIM HELLO " + TOK_B)
+        r = d.wait(lambda l: l.startswith(("OK auth", "EVT pair=")), 1.5)
+        check("HELLO waits while the phone is pairing", r is None, r)
+        d.send("BLESIM SEC 42519")
+        r = d.wait(lambda l: l.startswith("EVT pair="), 5)
+        check("robot shows the number to compare", r == "EVT pair=confirm pin=042519", r)
+        time.sleep(0.8)
+        shot = d.cmd("SHOT", "SHOT")
+        check("number screen drawn", lit(shot) > 300, lit(shot))
+        d.send("TAP")
+        got = [d.wait(lambda l: l.startswith(("EVT pair=", "EVT secure=", "OK auth")), 5) for _ in range(3)]
+        check("tap = same number: confirmed, encrypted, unlocked",
+              got[0] == "EVT pair=confirmed" and got[1] is not None and got[1].startswith("EVT secure=1") and "OK auth" in got[2:] + [d.wait(lambda l: l == "OK auth", 2)], got)
+        check("STATUS secure=1 for this link", d.status().get("secure") == "1")
+        r = d.cmd("BLESIM STATUS", "STATUS")
+        check("paired phone can use the robot", r is not None and r.startswith("STATUS"), r)
+
+        d.cmd("BLESIM BYE", "OK bye")
+        d.cmd("BLESIM CONNECT", "OK connect")
+        d.send("BLESIM HELLO " + TOK_B)
+        d.send("BLESIM SEC 111111")
+        d.wait(lambda l: l.startswith("EVT pair=confirm"), 5)
+        time.sleep(0.5)
+        d.send("HOLD")
+        r1 = d.wait(lambda l: l.startswith("EVT pair="), 5)
+        r2 = d.wait(lambda l: l.startswith("EVT secure="), 5)
+        r3 = d.wait(lambda l: l.startswith("EVT pair="), 5)
+        check("hold = different number: refused, not encrypted", r1 == "EVT pair=refused" and r2 == "EVT secure=0", f"{r1} {r2}")
+        check("then it falls back to touch-to-pair", r3 == "EVT pair=wait", r3)
+        time.sleep(0.5)
+        d.send("HOLD")
+        d.wait(lambda l: l.startswith("EVT pair="), 5)
+        check("still locked", (d.cmd("BLESIM STATUS", "STATUS") or "").startswith("ERR locked"))
+
+        # a phone that ignores the pairing request: after ~12 s the known token still works
+        time.sleep(10.5)            # pause after the refusal
+        d.cmd("BLESIM BYE", "OK bye")
+        d.cmd("BLESIM HELLO " + TOK_A, "EVT pair=")          # touch-pair TOK_A the old way
+        time.sleep(0.6); d.send("TAP"); d.wait(lambda l: l == "OK auth", 5)
+        phones_before = int(d.status().get("phones", -1))
+        d.cmd("BLESIM BYE", "OK bye")
+        d.cmd("BLESIM CONNECT", "OK connect")
+        t0 = time.time()
+        d.send("BLESIM HELLO " + TOK_A)
+        r = d.wait(lambda l: l.startswith(("OK auth", "EVT secure=")), 20)
+        r2 = d.wait(lambda l: l == "OK auth", 3) if r and r.startswith("EVT") else r
+        check("no answer to the pairing request: known phone gets in after ~12 s", r == "EVT secure=none" and r2 == "OK auth" and 10 < time.time() - t0 < 16,
+              f"{r} {r2} {time.time() - t0:.1f}s")
+        # once a phone pairs with encryption, its plain token is retired
+        d.cmd("BLESIM BYE", "OK bye")
+        d.cmd("BLESIM CONNECT", "OK connect")
+        d.send("BLESIM HELLO " + TOK_A)
+        d.cmd("BLESIM SECDONE 1", "OK secdone")
+        d.wait(lambda l: l == "OK auth", 5)
+        check("encrypted pairing retires the phone's plain token", int(d.status().get("phones", -1)) == phones_before - 1, f"{phones_before} -> {d.status().get('phones')}")
+        d.cmd("BLESIM BYE", "OK bye")
+        d.cmd("UNPAIR", "OK unpaired")
+
+    # ---------- QR code on the Info screen opens the app ----------
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        cv2 = None
+    d.cmd("EYES", "OK eyes")
+    time.sleep(1)
+    d.cmd("MENU", "OK menu"); d.wait(lambda l: l == "EVT mode=menu", 5); time.sleep(0.3)
+    for _ in range(3):
+        d.send("TAP"); time.sleep(0.5)
+    d.send("HOLD"); d.wait(lambda l: l.startswith("EVT menu_pick="), 5)
+    time.sleep(0.8)
+    shot = d.cmd("SHOT", "SHOT")
+    if cv2 is not None and shot and shot.startswith("SHOT "):
+        buf = bytes.fromhex(shot[5:])
+        img = np.zeros((64, 128), np.uint8)
+        for y in range(64):
+            for x in range(128):
+                if buf[(y // 8) * 128 + x] & (1 << (y % 8)):
+                    img[y, x] = 255
+        big = cv2.resize(img, None, fx=6, fy=6, interpolation=cv2.INTER_NEAREST)
+        text = cv2.QRCodeDetector().detectAndDecode(big)[0]
+        check("QR code on the robot's screen opens the app", text == "https://deepanker69.github.io/eye-anims/app/?qr", repr(text))
+    else:
+        print("      (skipped QR decode: pip install opencv-python-headless)")
+    d.send("TAP")
+    check("tap on Info shows the details", d.wait(lambda l: l.startswith("EVT info="), 5) == "EVT info=details")
+    d.cmd("EYES", "OK eyes")
+
     # ---------- night mode ----------
     t = d.cmd("TIME", "TIME")
     hour = int(t.split()[2].split(":")[0]) if t and t.startswith("TIME") else None

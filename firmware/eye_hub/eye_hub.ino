@@ -26,6 +26,7 @@
 #include "config.h"
 #include "escript.h"
 #include "face_eyes.h"   // the default eyes (EyeScript, built from faces/eyes.es by tools/build_games.py)
+#include "qr_app.h"      // QR code that opens the web app (tools/make_qr.py)
 #include "ui.h"
 
 #define SCREEN_W 128
@@ -156,6 +157,21 @@ volatile bool bleConnected = false;
 volatile bool bleAuthed = false;   // this Bluetooth link belongs to an allowed phone
 volatile uint32_t bleConnSeq = 0;  // changes on every connect / disconnect: a pairing belongs to one exact link
 uint32_t pairConn = 0;
+// Encrypted pairing (0.10.0): on connect the robot asks the phone to pair (LE Secure Connections, numeric comparison):
+// the phone and the robot show the same 6-digit number and a tap on the robot confirms. Bonded phones reconnect
+// encrypted without asking. A phone that cannot pair this way falls back to HELLO + touch (above).
+volatile bool secAsk = false;        // set by the BLE task: a number to confirm (secPin on link secHandle)
+volatile uint32_t secPin = 0, secAskSeq = 0;
+volatile uint16_t secHandle = 0;
+volatile int8_t secDone = 0;         // set by the BLE task: 1 = link encrypted + authenticated, -1 = pairing failed
+volatile bool secPending = false;    // pairing / encryption running on this link
+volatile bool bleSecure = false;     // this link is encrypted + authenticated
+volatile uint32_t secStart = 0;
+bool secSim = false, secFresh = false;
+String helloLater = "";              // a HELLO that arrived while the pairing was running
+NimBLEServer *bleSrv = nullptr;
+#define SEC_NO_ANSWER_MS 12000       // phone ignored the pairing request: fall back to HELLO + touch
+#define SEC_CONFIRM_MS 28000         // the phone's pairing times out after 30 s
 String pairToken = "";             // token waiting for a touch
 bool reqPair = false, pairSim = false;
 uint32_t pairLockUntil = 0;        // after a refusal, new requests wait a bit
@@ -288,6 +304,21 @@ bool phoneKnown(const String &tok) {
   return s.indexOf("," + tokenHash(tok) + ",") >= 0;
 }
 
+void removePhone(const String &tok) {
+  String h = tokenHash(tok), old = prefs.getString("phones", ""), s;
+  int start = 0;
+  while (old.length() && start <= (int)old.length()) {
+    int end = old.indexOf(',', start);
+    if (end < 0) end = old.length();
+    String one = old.substring(start, end);
+    if (one.length() && one != h) { if (s.length()) s += ","; s += one; }
+    start = end + 1;
+  }
+  if (s != old) { if (s.length()) prefs.putString("phones", s); else prefs.remove("phones"); }
+}
+
+int pairedCount() { return NimBLEDevice::getNumBonds() + phoneCount(); }   // encrypted bonds + touch-paired tokens
+
 void addPhone(const String &tok) {   // newest first; the oldest is dropped when the list is full
   if (phoneKnown(tok)) return;
   String s = tokenHash(tok), old = prefs.getString("phones", "");
@@ -323,7 +354,9 @@ void sendStatus() {
   s += " nightfrom=" + String(nightFrom);
   s += " nightto=" + String(nightTo);
   s += " nightnow=" + String(nightNow ? 1 : 0);
-  s += " phones=" + String(phoneCount());
+  s += " phones=" + String(pairedCount());
+  s += " bonds=" + String(NimBLEDevice::getNumBonds());
+  s += " secure=" + String(bleSecure ? 1 : 0);
   s += " touch=" + String(digitalRead(PIN_TOUCH) == HIGH ? 1 : 0);
   s += " best_flappy=" + String(prefs.getUInt("bestF", 0));
   s += " best_dino=" + String(prefs.getUInt("bestD", 0));
@@ -353,18 +386,25 @@ void handleCommand(String line, bool fromBle) {
 
   if (cmd == "PING") say("PONG");
   else if (cmd == "HELLO") {
-    if (!fromBle || bleAuthed) say("OK auth");
+    if (!fromBle) say("OK auth");
+    else if (bleAuthed) { if (bleSecure && validToken(arg)) removePhone(arg); say("OK auth"); }
     else if (!validToken(arg)) say("ERR bad token");
-    else if (phoneKnown(arg)) { bleAuthed = true; say("OK auth"); }
-    else if (pairToken.length() || reqPair) say("ERR busy: another phone is pairing");
-    else if (millis() < pairLockUntil) say("ERR wait a few seconds");
-    else { pairToken = arg; pairConn = bleConnSeq; reqPair = true; say("EVT pair=wait"); }
+    else if (secPending) helloLater = arg;   // answered when the Bluetooth pairing finishes (secFinish)
+    else helloFallback(arg);
   } else if (cmd == "UNPAIR") {
     prefs.remove("phones");
-    say("OK unpaired");   // this link stays open; other phones must be allowed again
+    NimBLEDevice::deleteAllBonds();
+    say("OK unpaired");   // this link stays open; other phones must pair again
   } else if (cmd == "BLESIM") {   // serial-only test hook: handle a line as if it came over Bluetooth
     if (fromBle) say("ERR unknown command (HELP)");
-    else if (arg.equalsIgnoreCase("BYE")) { bleAuthed = false; say("OK bye"); }   // simulated disconnect
+    else if (arg.equalsIgnoreCase("BYE")) { bleAuthed = false; bleSecure = false; secPending = false; helloLater = ""; say("OK bye"); }   // simulated disconnect
+    else if (arg.equalsIgnoreCase("CONNECT")) {   // simulated connect: the pairing request is now running
+      bleAuthed = false; bleSecure = false; helloLater = ""; secSim = true; secStart = millis(); secPending = true; say("OK connect");
+    } else if (arg.startsWith("SEC ") || arg.startsWith("sec ")) {   // simulated phone pairing: number to confirm
+      secSim = true; secPin = arg.substring(4).toInt(); secHandle = 0xFFFF; secAskSeq = bleConnSeq; secAsk = true; say("OK sec");
+    } else if (arg.startsWith("SECDONE ") || arg.startsWith("secdone ")) {   // simulated end of pairing: 1 ok, 0 failed
+      secSim = true; secDone = arg.substring(8).toInt() ? 1 : -1; say("OK secdone");
+    }
     else if (reqPair || pairToken.length()) handleCommand(arg, true);   // a pairing is running: leave its source alone
     else { pairSim = true; handleCommand(arg, true); if (!reqPair) pairSim = false; }
   } else if (cmd == "UPDATE") {
@@ -423,7 +463,7 @@ void handleCommand(String line, bool fromBle) {
       say("OK loc " + locCity + " src=" + locSrc);
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>)");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>|BYE|CONNECT|SEC <pin>|SECDONE 0-1)");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST eyes";   // the built-in face first, then the cloud animations
@@ -502,7 +542,10 @@ void handleCommand(String line, bool fromBle) {
 
 void idleTick();
 
+void secTick();
+
 void service() {
+  secTick();
   idleTick();
   locTick();
   nightTick(false);
@@ -512,7 +555,7 @@ void service() {
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
 }
 
-bool pendingRequest() { return reqGame || reqAnim.length() || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest || reqLoc || reqPair; }
+bool pendingRequest() { return reqGame || reqAnim.length() || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest || reqLoc || reqPair || secAsk || secDone; }
 
 // ---------- touch ----------
 void touchUpdate() {
@@ -1896,10 +1939,24 @@ void runGamesMenu() {
   else if (pick >= 2 && pick < n - 1) reqGame = GAME_CLOUD_BASE + (pick - 2);
 }
 
+// Info: first the QR code that opens the app, a tap shows the details; closes after 10 s without a touch.
 void showInfo() {
   String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("no WiFi");
-  infoScreen(FW_VERSION, bleName.c_str(), phoneCount(), ip.c_str());
-  waitService(6000);
+  bool details = false;
+  uint32_t last = millis();
+  evPress = evTap = evHold = evLong = false;
+  modeStr = "info";
+  while (millis() - last < 10000) {
+    service();
+    touchUpdate();
+    evPress = evLong = false;
+    if (pendingRequest() || take(evHold)) break;
+    if (take(evTap)) { details = !details; last = millis(); say(String("EVT info=") + (details ? "details" : "qr")); }
+    if (details) infoScreen(FW_VERSION, bleName.c_str(), pairedCount(), ip.c_str());
+    else qrInfoScreen(FW_VERSION);
+    delay(40);
+  }
+  modeStr = "anim";
 }
 
 void runMenu() {
@@ -1932,7 +1989,7 @@ void runPairScreen() {
     else if (millis() - t0 > PAIR_WAIT_MS) result = -1;
     else if (!pairSim && (!bleConnected || pairConn != bleConnSeq)) result = -2;
     evPress = evLong = false;
-    pairScreen(millis() - t0, PAIR_WAIT_MS);
+    pairScreen(millis() - t0, PAIR_WAIT_MS, 0);
     delay(25);
   }
   if (result == 1 && !pairSim && pairConn != bleConnSeq) result = -2;   // the asking phone left just now
@@ -1953,20 +2010,106 @@ void runPairScreen() {
   modeStr = "anim";
 }
 
+// HELLO without (or after a failed) encrypted pairing: a known token unlocks, a new one asks for a touch.
+void helloFallback(const String &tok) {
+  if (phoneKnown(tok)) { bleAuthed = true; say("OK auth"); }
+  else if (pairToken.length() || reqPair) say("ERR busy: another phone is pairing");
+  else if (millis() < pairLockUntil) say("ERR wait a few seconds");
+  else { pairToken = tok; pairConn = bleConnSeq; if (secSim) pairSim = true; reqPair = true; say("EVT pair=wait"); }
+}
+
+// The Bluetooth pairing finished (r = 1 encrypted + authenticated, -1 failed).
+void secFinish(int r) {
+  secPending = false;
+  if (r == 1) {
+    bleSecure = true;
+    bleAuthed = true;
+    say(String("EVT secure=1 bonds=") + NimBLEDevice::getNumBonds());
+    if (secFresh) say("EVT pair=ok phones=" + String(pairedCount()));
+    if (helloLater.length()) { removePhone(helloLater); helloLater = ""; say("OK auth"); }
+  } else {
+    bleSecure = false;
+    say("EVT secure=0");
+    if (helloLater.length()) { String t = helloLater; helloLater = ""; helloFallback(t); }
+  }
+  secFresh = false;
+  secSim = false;
+}
+
+// From service(): a phone that never answers the pairing request falls back to HELLO + touch.
+void secTick() {
+  if (secPending && !secAsk && !modeStr.equals("pair") && millis() - secStart > SEC_NO_ANSWER_MS) {
+    secPending = false;
+    if (helloLater.length()) { String t = helloLater; helloLater = ""; say("EVT secure=none"); helloFallback(t); }
+    secSim = false;
+  }
+}
+
+// "Same number on your phone? TAP ME = yes": numeric comparison for the encrypted pairing.
+void runSecPairScreen() {
+  uint32_t pin = secPin, seq = secAskSeq;
+  uint16_t handle = secHandle;
+  bool sim = secSim;
+  modeStr = "pair";
+  char b[40];
+  snprintf(b, sizeof b, "EVT pair=confirm pin=%06lu", (unsigned long)pin);
+  say(b);
+  evPress = evTap = evHold = evLong = false;
+  uint32_t t0 = millis();
+  int result = 0;                    // 1 same number, -1 refused / no answer, -2 phone went away
+  while (!result) {
+    service();
+    touchUpdate();
+    if (take(evTap)) result = 1;
+    else if (take(evHold)) result = -1;
+    else if (millis() - t0 > SEC_CONFIRM_MS) result = -1;
+    else if (!sim && (!bleConnected || seq != bleConnSeq)) result = -2;
+    evPress = evLong = false;
+    pairScreen(millis() - t0, SEC_CONFIRM_MS, pin);
+    delay(25);
+  }
+  if (result != -2 && !sim && bleSrv) {
+    NimBLEConnInfo ci = bleSrv->getPeerInfoByHandle(handle);
+    NimBLEDevice::injectConfirmPasskey(ci, result == 1);
+  }
+  say(result == 1 ? "EVT pair=confirmed" : (result == -1 ? "EVT pair=refused" : "EVT pair=gone"));
+  if (result == 1) { secFresh = true; display.invertDisplay(true); delay(90); display.invertDisplay(false); }
+  if (sim && result != -2) secDone = (result == 1) ? 1 : -1;   // simulated phone: the pairing ends right away
+  wakeAt = millis();
+  evPress = evTap = evHold = evLong = false;
+  modeStr = "anim";
+}
+
 // ---------- Bluetooth ----------
 class ServerCb : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *s, NimBLEConnInfo &info) override {
     bleConnected = true;
     bleAuthed = false;
+    bleSecure = false;
     bleConnSeq++;
     markActivity();
     s->updateConnParams(info.getConnHandle(), 12, 24, 0, 400);   // 15-30 ms interval, 4 s supervision timeout
+    secStart = millis();
+    secPending = true;
+    NimBLEDevice::startSecurity(info.getConnHandle());           // ask the phone to pair / resume encryption
   }
   void onDisconnect(NimBLEServer *s, NimBLEConnInfo &info, int reason) override {
     bleConnected = false;
     bleAuthed = false;
+    bleSecure = false;
+    secPending = false;
     bleConnSeq++;
     NimBLEDevice::startAdvertising();
+  }
+  void onConfirmPassKey(NimBLEConnInfo &info, uint32_t pin) override {   // BLE task: the main loop shows the number
+    secPin = pin;
+    secHandle = info.getConnHandle();
+    secAskSeq = bleConnSeq;
+    secAsk = true;
+    markActivity();
+  }
+  void onAuthenticationComplete(NimBLEConnInfo &info) override {
+    secDone = (info.isEncrypted() && info.isAuthenticated()) ? 1 : -1;
   }
 };
 
@@ -1988,7 +2131,10 @@ void startBLE() {
   snprintf(n, sizeof n, "EyeBot-%04X", (uint16_t)(ESP.getEfuseMac() >> 32));
   bleName = n;
   NimBLEDevice::init(bleName.c_str());
+  NimBLEDevice::setSecurityAuth(true, true, true);              // bonding, MITM protection, LE Secure Connections
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_YESNO);       // screen + "yes" (the touch sensor): numeric comparison
   NimBLEServer *srv = NimBLEDevice::createServer();
+  bleSrv = srv;
   srv->setCallbacks(new ServerCb());
   NimBLEService *svc = srv->createService(BLE_SVC_UUID);
   NimBLECharacteristic *rx = svc->createCharacteristic(BLE_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
@@ -2017,6 +2163,8 @@ bool handleRequests() {
   if (reqOta.length()) { String p = reqOta; reqOta = ""; otaRun(p, reqOtaApply); return true; }
   if (reqScriptTest) { reqScriptTest = false; runScriptTest(); return true; }
   if (reqLoc) { reqLoc = false; ipLocate(); return true; }
+  if (secAsk) { secAsk = false; runSecPairScreen(); setupDrawn = false; return true; }
+  if (secDone) { int r = secDone; secDone = 0; secFinish(r); return true; }
   if (reqPair) { reqPair = false; runPairScreen(); setupDrawn = false; return true; }
   if (reqMenu) {
     reqMenu = false;

@@ -296,36 +296,73 @@ void infoScreen(const char *version, const char *ble, int phones, const char *ip
   display.display();
 }
 
+// QR code (tools/make_qr.py) as dark modules on a white 64 x 64 square at (x, y): 2 px per module, 3 px quiet zone.
+void drawQr(int x, int y) {
+  display.fillRect(x, y, 64, 64, W_);
+  for (int r = 0; r < QR_APP_SIZE; r++)
+    for (int c = 0; c < QR_APP_SIZE; c++)
+      if (QR_APP[r * QR_APP_BPR + c / 8] & (0x80 >> (c & 7))) display.fillRect(x + 3 + c * 2, y + 3 + r * 2, 2, 2, B_);
+}
+
 void setupScreen(const char *ble, bool authed) {
   uint32_t t = millis();
   display.clearDisplay();
-  headerBar("HELLO!", -1, 0);
-  eyePair(22, 34, 10, 14, 6, ((t / 800) % 2) ? 2 : -2, 0, (t % 2400) < 140);
   display.setTextSize(1);
   display.setTextColor(W_);
   if (authed) {
+    headerBar("HELLO!", -1, 0);
+    eyePair(22, 34, 10, 14, 6, ((t / 800) % 2) ? 2 : -2, 0, (t % 2400) < 140);
     display.setCursor(44, 18); display.print("App connected!");
     display.setCursor(44, 32); display.print("Now enter your");
     display.setCursor(44, 42); display.print("WiFi in the app");
   } else {
-    display.setCursor(44, 16); display.print("Open the");
-    display.setCursor(44, 26); display.print("EyeBot app,");
-    display.setCursor(44, 36); display.print("connect to");
-    display.setCursor(44, 48); display.print(ble);
+    drawQr(0, 0);
+    display.setCursor(70, 4); display.print("Hello!");
+    display.setCursor(70, 18); display.print("Scan me");
+    display.setCursor(70, 28); display.print("to open");
+    display.setCursor(70, 38); display.print("the app");
+    display.setCursor(70, 54); display.print(ble + (strlen(ble) > 4 ? strlen(ble) - 4 : 0));   // last 4: "CC52"
+    if ((t / 500) % 2) display.fillTriangle(66, 30, 66, 36, 63, 33, W_);                       // little arrow at the code
   }
   display.display();
 }
 
-// A new phone wants to connect: curious eyes, both choices always visible, a bar shows the time left.
-void pairScreen(uint32_t elapsed, uint32_t total) {
+// Info, first page: the QR code that opens the app.
+void qrInfoScreen(const char *version) {
   uint32_t t = millis();
   display.clearDisplay();
-  int bob = ((t / 300) % 2) ? 1 : 0;
-  eyePair(64, 12 + bob, 14, 18, 12, ((t / 600) % 2) ? 4 : -4, 0, (t % 2100) < 120);
-  textCentered("New phone?", 25, 1, W_);
-  display.fillRoundRect(16, 35, 96, 11, 3, W_);                  // the main choice, inverted so it stands out
-  textCentered("TAP ME = allow", 37, 1, B_);
-  textCentered("hold = no", 47, 1, W_);
+  drawQr(0, 0);
+  display.setTextSize(1);
+  display.setTextColor(W_);
+  display.setCursor(70, 4); display.print("Scan me");
+  display.setCursor(70, 14); display.print("for the");
+  display.setCursor(70, 24); display.print("app!");
+  display.setCursor(70, 42); display.print("v"); display.print(version);
+  if ((t / 700) % 2) { display.setCursor(70, 54); display.print("tap=more"); }
+  display.display();
+}
+
+// A new phone wants to connect. pin == 0: touch-to-pair (fallback); otherwise the 6-digit number the phone shows too.
+// Both choices are always visible; the bar shows the time left.
+void pairScreen(uint32_t elapsed, uint32_t total, uint32_t pin) {
+  uint32_t t = millis();
+  display.clearDisplay();
+  if (pin) {
+    char b[10];
+    snprintf(b, sizeof b, "%03lu %03lu", (unsigned long)(pin / 1000) % 1000, (unsigned long)pin % 1000);
+    textCentered("Same on your phone?", 2, 1, W_);
+    textCentered(b, 14, 2, W_);
+    display.fillRoundRect(16, 35, 96, 11, 3, W_);
+    textCentered("TAP ME = yes", 37, 1, B_);
+    textCentered("hold = no", 47, 1, W_);
+  } else {
+    int bob = ((t / 300) % 2) ? 1 : 0;
+    eyePair(64, 12 + bob, 14, 18, 12, ((t / 600) % 2) ? 4 : -4, 0, (t % 2100) < 120);
+    textCentered("New phone?", 25, 1, W_);
+    display.fillRoundRect(16, 35, 96, 11, 3, W_);                // the main choice, inverted so it stands out
+    textCentered("TAP ME = allow", 37, 1, B_);
+    textCentered("hold = no", 47, 1, W_);
+  }
   int w = (int)((SCREEN_W - 8) * (total - min(elapsed, total)) / total);
   display.drawRoundRect(3, 57, SCREEN_W - 6, 7, 3, W_);
   if (w > 0) display.fillRoundRect(4, 58, w, 5, 2, W_);

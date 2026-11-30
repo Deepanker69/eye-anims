@@ -29,6 +29,11 @@
     if (cmd === 'HELLO') {
       if (state.authed) return notify('OK auth');
       if (!/^[A-Za-z0-9]{16,64}$/.test(arg)) return notify('ERR bad token');
+      if (state.secure) {   // the phone pairs with encryption: number shown, robot tapped, link encrypted
+        state.pairPrompts++;
+        notify('EVT pair=confirm pin=042519');
+        return setTimeout(() => { state.authed = true; notify('EVT pair=confirmed'); notify('EVT secure=1 bonds=1'); notify('OK auth'); }, 300);
+      }
       if (state.phones.includes(arg)) { state.authed = true; return notify('OK auth'); }
       state.pairPrompts++;
       notify('EVT pair=wait');
