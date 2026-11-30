@@ -78,7 +78,7 @@ d = Dev()
 time.sleep(1)
 st = d.status()
 check("board answers", bool(st))
-check("firmware 0.6.1", st.get("v") == "0.6.1", st.get("v"))
+check("firmware >= 0.6.1 (has the sleep screen)", tuple(int(x) for x in st.get("v", "0.0.0").split(".")) >= (0, 6, 1), st.get("v"))
 check("default sleep delay is 30 s", st.get("sleep") == "30", st.get("sleep"))
 
 # short delay so the test is quick
