@@ -95,6 +95,7 @@ t('locCommand builds a clean LOC command', () => {
   assert.strictEqual(P.locCommand(35.6, 139.7, 'Tōkyō'), 'LOC 35.6000,139.7000,Tokyo');
   assert.strictEqual(P.locCommand(1, 2, '東京'), 'LOC 1.0000,2.0000,My city');
   assert.strictEqual(P.locCommand(1, 2, 'A very very long city name here').split(',')[2].length <= 16, true);
+  assert.strictEqual(P.locCommand(26.9124, 75.7873, 'Jaipur', 'gps'), 'LOC 26.9124,75.7873,Jaipur,gps');
   assert.throws(() => P.locCommand(95, 0, 'x'));
   assert.throws(() => P.locCommand('abc', 0, 'x'));
 });

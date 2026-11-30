@@ -72,6 +72,9 @@ struct Weather {
 } wx;
 float locLat = 28.6139f, locLon = 77.2090f;   // default: New Delhi (change it in the app)
 String locCity = "New Delhi";
+String locSrc = "default";                     // where the location came from: default | ip | gps | manual
+uint32_t lastIpLoc = 0;                        // last automatic (IP) lookup
+bool reqLoc = false;                           // run the IP lookup from the main loop
 int tzOffset = 19800;                          // seconds from UTC, refreshed from the weather reply
 
 bool fetchWeather();
@@ -268,6 +271,7 @@ void sendStatus() {
   s += " anims=" + String(nameCount);
   s += " default=" + defaultName();
   s += " city=" + locCity;
+  s += " locsrc=" + locSrc;
   s += " autoupdate=" + String(autoUpdate ? 1 : 0);
   s += " part=" + String(esp_ota_get_running_partition()->label);
   s += " ota=" + otaState();
@@ -379,23 +383,30 @@ void handleCommand(String line, bool fromBle) {
       say("TIME " + String(b) + " tz=" + String(tzOffset));
     }
   } else if (cmd == "LOC") {
+    // LOC <lat>,<lon>,<name>[,gps|manual]   or   LOC AUTO (find the city from the internet address)
+    if (arg.equalsIgnoreCase("AUTO")) {
+      locSrc = "ip"; prefs.putString("locsrc", locSrc);
+      lastIpLoc = 0;
+      if (WiFi.status() == WL_CONNECTED) reqLoc = true;
+      say("OK loc auto");
+      return;
+    }
     int c1 = arg.indexOf(','), c2 = (c1 < 0) ? -1 : arg.indexOf(',', c1 + 1);
     String a = (c1 < 0) ? "" : arg.substring(0, c1), o = (c2 < 0) ? "" : arg.substring(c1 + 1, c2);
     a.trim(); o.trim();
     char *e1 = nullptr, *e2 = nullptr;
     float la = strtof(a.c_str(), &e1), lo = strtof(o.c_str(), &e2);
     bool numOk = c2 > 0 && a.length() && o.length() && e1 && e2 && *e1 == 0 && *e2 == 0;
-    if (!numOk || la < -90 || la > 90 || lo < -180 || lo > 180) say("ERR use: LOC <lat>,<lon>,<name>");
+    if (!numOk || la < -90 || la > 90 || lo < -180 || lo > 180) say("ERR use: LOC <lat>,<lon>,<name>[,gps] or LOC AUTO");
     else {
-      String nm = arg.substring(c2 + 1), clean = "";
-      for (size_t i = 0; i < nm.length(); i++) { char ch = nm[i]; if (ch >= 32 && ch < 127 && ch != ',') clean += ch; }
-      clean.trim();
-      if (clean.length() > 16) clean = clean.substring(0, 16);
-      if (!clean.length()) clean = "My city";
-      locLat = la; locLon = lo; locCity = clean;
-      prefs.putFloat("lat", la); prefs.putFloat("lon", lo); prefs.putString("city", clean);
-      wx.valid = false; wx.lastTry = 0;
-      say("OK loc " + clean);
+      String nm = arg.substring(c2 + 1), src = "manual";
+      int c3 = nm.lastIndexOf(',');
+      if (c3 >= 0) {
+        String tag = nm.substring(c3 + 1); tag.trim(); tag.toLowerCase();
+        if (tag == "gps" || tag == "manual") { src = tag; nm = nm.substring(0, c3); }
+      }
+      setLocation(la, lo, nm, src);
+      say("OK loc " + locCity + " src=" + locSrc);
     }
   } else if (cmd == "LOCK") {
     say("OK locked");
@@ -550,13 +561,14 @@ void idleTick();
 void service() {
   upService();
   idleTick();
+  locTick();
   otaTick();   // runs from every loop that services commands, not just loop(): the player never returns to loop()
   pollSerial();
   char b[CMD_LEN];
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
 }
 
-bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest; }
+bool pendingRequest() { return reqGame || reqAnim.length() || reqNext || reqAuto || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest || reqLoc; }
 
 // ---------- touch ----------
 void touchUpdate() {
@@ -703,6 +715,78 @@ void mergeLocal() {
     if (!dup && nameCount < MAX_ANIMS) names[nameCount++] = n;
   }
   root.close();
+}
+
+// ---------- location ----------
+// Priority: a city the owner chose (app search = "manual", phone GPS = "gps") is never overwritten.
+// Otherwise ("default" / "ip") the robot looks itself up from its internet address after connecting and once a day.
+void setLocation(float la, float lo, const String &name, const String &src) {
+  String clean = "";
+  for (size_t i = 0; i < name.length(); i++) { char ch = name[i]; if (ch >= 32 && ch < 127 && ch != ',') clean += ch; }
+  clean.trim();
+  if (clean.length() > 16) clean = clean.substring(0, 16);
+  if (!clean.length()) clean = "My city";
+  locLat = la; locLon = lo; locCity = clean; locSrc = src;
+  prefs.putFloat("lat", la); prefs.putFloat("lon", lo); prefs.putString("city", clean); prefs.putString("locsrc", src);
+  wx.valid = false; wx.lastTry = 0;          // fetch the weather for the new place
+}
+
+bool locIsAuto() { return locSrc == "default" || locSrc == "ip"; }
+
+// City from the internet address: ipwho.is (HTTPS), falling back to ip-api.com. City-level accuracy only:
+// some internet providers are registered in another city, which is why the app has "Use my location".
+bool ipLocate() {
+  if (WiFi.status() != WL_CONNECTED || !locIsAuto()) return false;
+  float la = 0, lo = 0;
+  String city = "";
+  int off = -999999;
+  {
+    WiFiClientSecure client;
+    client.setInsecure();   // public, non-secret data
+    HTTPClient http;
+    http.setTimeout(10000);
+    if (http.begin(client, "https://ipwho.is/?fields=success,city,latitude,longitude,timezone")) {
+      if (http.GET() == 200) {
+        JsonDocument d;
+        if (!deserializeJson(d, http.getString()) && (d["success"] | false)) {
+          la = d["latitude"] | 0.0f; lo = d["longitude"] | 0.0f; city = String((const char *)(d["city"] | ""));
+          off = d["timezone"]["offset"] | -999999;
+        }
+      }
+      http.end();
+    }
+  }
+  if (!city.length()) {
+    WiFiClient plain;
+    HTTPClient http;
+    http.setTimeout(10000);
+    if (http.begin(plain, "http://ip-api.com/json/?fields=status,city,lat,lon,offset")) {
+      if (http.GET() == 200) {
+        JsonDocument d;
+        if (!deserializeJson(d, http.getString()) && String((const char *)(d["status"] | "")) == "success") {
+          la = d["lat"] | 0.0f; lo = d["lon"] | 0.0f; city = String((const char *)(d["city"] | ""));
+          off = d["offset"] | -999999;
+        }
+      }
+      http.end();
+    }
+  }
+  lastIpLoc = millis() ? millis() : 1;
+  if (!city.length() || (la == 0 && lo == 0) || la < -90 || la > 90 || lo < -180 || lo > 180) {
+    lastIpLoc = millis() - 23UL * 3600UL * 1000UL;   // failed: try again in about an hour
+    say("EVT loc=fail");
+    return false;
+  }
+  setLocation(la, lo, city, "ip");
+  if (off > -50400 && off < 50400 && off != tzOffset) { tzOffset = off; prefs.putInt("tz", off); startTime(); }
+  say("EVT loc=auto city=" + locCity);
+  return true;
+}
+
+// From service(): ask for an IP lookup soon after Wi-Fi is up and then daily, only while the eyes/animations show.
+void locTick() {
+  if (reqLoc || !locIsAuto() || WiFi.status() != WL_CONNECTED || !modeStr.startsWith("anim")) return;
+  if (lastIpLoc == 0 || millis() - lastIpLoc > 24UL * 3600UL * 1000UL) { lastIpLoc = millis() ? millis() : 1; reqLoc = true; }
 }
 
 // ---------- clock + weather widgets ----------
@@ -1941,6 +2025,7 @@ bool handleRequests() {
   if (reqSleep) { reqSleep = false; runSleepScreen(); return true; }
   if (reqOta.length()) { String p = reqOta; reqOta = ""; otaRun(p, reqOtaApply); return true; }
   if (reqScriptTest) { reqScriptTest = false; runScriptTest(); return true; }
+  if (reqLoc) { reqLoc = false; ipLocate(); return true; }
   if (upDeferred) { upDeferred = false; finalizeUpload(); }
   if (delPending.length()) { LittleFS.remove("/" + delPending + ".anim"); delPending = ""; }
   if (reqMenu) {
@@ -2051,6 +2136,7 @@ void setup() {
   locLat = prefs.getFloat("lat", locLat);
   locLon = prefs.getFloat("lon", locLon);
   locCity = prefs.getString("city", locCity);
+  locSrc = prefs.getString("locsrc", prefs.isKey("city") ? "manual" : "default");
   tzOffset = prefs.getInt("tz", tzOffset);
   pinCode = prefs.getString("pin", "");
   if (!pinCode.length()) { pinCode = String(random(100000, 1000000)); prefs.putString("pin", pinCode); }

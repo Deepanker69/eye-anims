@@ -238,8 +238,13 @@
       <input id="city" autocomplete="off" placeholder="e.g. Pune, London, Tokyo" disabled>
       <button id="btnCity" disabled style="flex:0 0 auto">🔍 Search</button>
     </div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnGps" disabled>📍 Use my location</button>
+      <button id="btnLocAuto" disabled>🌐 Auto</button>
+    </div>
     <div id="cityResults"></div>
-    <div class="sub" style="margin-top:8px">The device syncs the time from the internet and picks the right timezone from your city. Eyes squint when it's 35°C or hotter.</div>
+    <div class="sub" style="margin-top:8px">📍 uses this phone's GPS (most accurate). 🌐 Auto lets the robot guess from its internet address (no phone needed, but only city-level and sometimes a nearby city). A city you pick always wins over Auto.
+      The device syncs the time from the internet and picks the right timezone from your city. Eyes squint when it's 35°C or hotter.</div>
   </section>
 
   <section class="card c-set">
@@ -368,7 +373,7 @@
     $('chipText').textContent = on ? 'Connected' + (name ? ' · ' + name : '') : 'Disconnected';
     $('btnConnect').disabled = on;
     $('btnDisconnect').disabled = !on;
-    for (const id of ['btnWifi','btnForget','btnUnlock','btnClock','btnWx','btnWxRefresh','city','btnCity','btnEyes','btnDefault','bright','loops','flip','sleepSel','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnUnlock','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','btnDefault','bright','loops','flip','sleepSel','btnAuto','btnNext','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     document.querySelectorAll('.cloudgame').forEach(b => { b.disabled = !on; });
     if (!on) {
@@ -407,13 +412,14 @@
     else if (m.type === 'list') showList(m.names);
     else if (m.type === 'games') showGames(m.games);
     else if (m.type === 'ok' && m.text === 'auth') onAuthed();
-    else if (m.type === 'ok' && m.text.startsWith('loc ')) { toast('Location saved'); send('WEATHER', true); send('STATUS', true); }
+    else if (m.type === 'ok' && m.text.startsWith('loc ')) { toast(m.text === 'loc auto' ? 'Finding the city...' : 'Location saved: ' + m.text.slice(4).replace(/ src=.*/, '')); send('WEATHER', true); send('STATUS', true); }
     else if (m.type === 'weather') showWeather(m.data);
     else if (m.type === 'err') { toast(m.text); if (/pin|locked/.test(m.text)) $('pin').focus(); }
     else if (m.type === 'event') {
       if (m.data.wifi === 'ok') { toast('Wi-Fi connected: ' + m.data.ip); confetti(120); }
       if (m.data.wifi === 'fail') toast('Wi-Fi failed. Check name and password.');
       if (m.data.anims) send('LIST', true);
+      if (m.data.loc === 'auto') { toast('Robot thinks it is in ' + m.data.city); send('WEATHER', true); send('STATUS', true); }
       if (m.data.score !== undefined) {
         const nb = +m.data.score > 0 && m.data.score === m.data.best;
         toast(nb ? '🏆 New best: ' + m.data.score + '!' : 'Game over: score ' + m.data.score + ' (best ' + m.data.best + ')');
@@ -449,6 +455,23 @@
     } catch (e) { toast('City search needs internet on this phone'); }
   }
 
+  // phone GPS -> city name (BigDataCloud reverse geocoding, free, no key) -> LOC lat,lon,name,gps
+  function useMyLocation() {
+    if (!navigator.geolocation) { toast('This browser cannot share your location'); return; }
+    toast('Finding you... 📍');
+    navigator.geolocation.getCurrentPosition(async pos => {
+      const lat = pos.coords.latitude, lon = pos.coords.longitude;
+      let name = '';
+      try {
+        const r = await fetch('https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=' + lat + '&longitude=' + lon + '&localityLanguage=en');
+        const j = await r.json();
+        name = j.city || j.locality || j.principalSubdivision || '';
+      } catch (e) { /* no name: the robot still gets the exact coordinates */ }
+      try { send(P.locCommand(lat, lon, name || 'My place', 'gps')); } catch (e) { toast(e.message); }
+    }, err => toast(err.code === 1 ? 'Location permission was denied' : 'Could not get your location'),
+    { enableHighAccuracy: false, timeout: 15000, maximumAge: 600000 });
+  }
+
   function fmtUp(s) { s = +s; const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? h + 'h ' + m + 'm' : m ? m + 'm ' + (s % 60) + 's' : s + 's'; }
 
   function showStatus(d) {
@@ -460,7 +483,9 @@
     current = d.mode || '';
     $('sMode').textContent = current.replace(':', ' · ') || '-';
     $('sDefault').textContent = d.default || '-';
-    $('sCity').textContent = d.city || '-'; $('cityNow').textContent = d.city ? '(now: ' + d.city + ')' : '';
+    $('sCity').textContent = d.city || '-';
+    const srcName = { gps: 'from GPS', manual: 'picked by you', ip: 'auto', default: 'not set yet' }[d.locsrc];
+    $('cityNow').textContent = d.city ? '(now: ' + d.city + (srcName ? ' · ' + srcName : '') + ')' : '';
     if (d.wifi === '1' && !wxAsked) { wxAsked = true; send('WEATHER', true); }
     if (!dragging) {
       if (d.bright !== undefined) { $('bright').value = d.bright; $('brightVal').textContent = Math.round(d.bright / 2.55) + '%'; }
@@ -566,6 +591,8 @@
     $('btnWx').onclick = () => send('SHOW weather');
     $('btnWxRefresh').onclick = () => { toast('Fetching weather...'); send('WEATHER'); };
     $('btnCity').onclick = searchCity;
+    $('btnGps').onclick = useMyLocation;
+    $('btnLocAuto').onclick = () => { toast('Robot will find its city by itself'); send('LOC AUTO'); };
     $('city').addEventListener('keydown', e => { if (e.key === 'Enter') searchCity(); });
     $('btnEyes').onclick = () => send('EYES');
     $('btnDefault').onclick = () => send('DEFAULT');

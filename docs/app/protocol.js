@@ -82,13 +82,14 @@
   };
 
   // LOC command for the device: plain ASCII city name (the OLED font has no accents), max 16 chars.
-  P.locCommand = function (lat, lon, name) {
+  // src: 'gps' when the coordinates come from the phone's GPS; otherwise the robot treats it as picked by hand
+  P.locCommand = function (lat, lon, name, src) {
     lat = Number(lat); lon = Number(lon);
     if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) throw new Error('Bad coordinates');
     let n = String(name || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^\x20-\x7E]/g, '').replace(/,/g, ' ').trim();
     if (n.length > 16) n = n.slice(0, 16).trim();
     if (!n) n = 'My city';
-    return 'LOC ' + lat.toFixed(4) + ',' + lon.toFixed(4) + ',' + n;
+    return 'LOC ' + lat.toFixed(4) + ',' + lon.toFixed(4) + ',' + n + (src === 'gps' ? ',gps' : '');
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = P;

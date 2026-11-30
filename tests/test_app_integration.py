@@ -64,6 +64,16 @@ DRIVER = r"""
     [...document.querySelectorAll('.cloudgame')].find(b => b.textContent.includes('Stack')).click();
     ok('tapping a cloud game sends GAME <id>', await waitFor(() => (M.games || []).includes('stack')), JSON.stringify(M.games));
     ok('built-in game buttons still work', ($('btnFlappy').click(), await waitFor(() => M.commands.includes('GAME flappy'))));
+    ok('city source shown next to the city', await waitFor(() => /picked by you/.test($('cityNow').textContent)), $('cityNow').textContent);
+    // fake phone GPS (Jaipur) and the reverse-geocoding service
+    navigator.geolocation.getCurrentPosition = (ok) => setTimeout(() => ok({ coords: { latitude: 26.91241, longitude: 75.78731 } }), 20);
+    const realFetch = window.fetch;
+    window.fetch = (u, o) => /bigdatacloud/.test(String(u)) ? Promise.resolve(new Response(JSON.stringify({ city: 'Jaipur' }))) : realFetch(u, o);
+    $('btnGps').click();
+    ok('"Use my location" sends the GPS position + city with src gps', await waitFor(() => (M.locs || []).includes('26.9124,75.7873,Jaipur,gps')), JSON.stringify(M.locs));
+    window.fetch = realFetch;
+    $('btnLocAuto').click();
+    ok('"Auto" asks the robot to locate itself', await waitFor(() => (M.locs || []).includes('AUTO')));
     ok('storage bar + empty list shown', await waitFor(() => $('upStorageText').textContent.includes('used of')));
 
     // pick a GIF the way a user would (file input)
