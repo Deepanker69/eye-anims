@@ -19,6 +19,9 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/pk.h>
 #include <esp_ota_ops.h>
+#include <mbedtls/gcm.h>
+#include <mqtt_client.h>       // internet control (cloud.ino): ESP-IDF MQTT client, part of the core
+#include <qrcode.h>            // ESP-IDF QR encoder (link code on the Info screen)
 #include "ota_key.h"
 #include <NimBLEDevice.h>
 #include <Adafruit_GFX.h>
@@ -183,6 +186,7 @@ static bool take(bool &f) { bool r = f; f = false; return r; }
 // ---------- output helpers ----------
 void say(const String &s) {
   Serial.println(s);
+  cloudSay(s);
   bool allow = bleAuthed || s.startsWith("ERR") || s == "OK auth" || s == "PONG" || s.startsWith("EVT pair=");
   if (bleConnected && pTx && allow) {
     String m = s + "\n";
@@ -357,11 +361,13 @@ void sendStatus() {
   s += " phones=" + String(pairedCount());
   s += " bonds=" + String(NimBLEDevice::getNumBonds());
   s += " secure=" + String(bleSecure ? 1 : 0);
+  s += " cloud=" + String(cloudState());
   s += " touch=" + String(digitalRead(PIN_TOUCH) == HIGH ? 1 : 0);
   s += " best_flappy=" + String(prefs.getUInt("bestF", 0));
   s += " best_dino=" + String(prefs.getUInt("bestD", 0));
   s += " games=" + String(cloudGameCount);
   s += " heap=" + String(ESP.getFreeHeap());
+  s += " maxblk=" + String((unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   s += " up=" + String(millis() / 1000);
   say(s);
 }
@@ -381,7 +387,7 @@ void handleCommand(String line, bool fromBle) {
     return;
   }
 
-  bool passive = cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "GAMES" || cmd == "SHOT";
+  bool passive = cmd == "CLOUD" || cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "GAMES" || cmd == "SHOT";
   if (!passive) markActivity();
 
   if (cmd == "PING") say("PONG");
@@ -407,6 +413,8 @@ void handleCommand(String line, bool fromBle) {
     }
     else if (reqPair || pairToken.length()) handleCommand(arg, true);   // a pairing is running: leave its source alone
     else { pairSim = true; handleCommand(arg, true); if (!reqPair) pairSim = false; }
+  } else if (cmd == "CLOUD") {
+    cloudCommand(arg);
   } else if (cmd == "UPDATE") {
     String path = "firmware/manifest.json";
     bool apply = true;
@@ -463,7 +471,7 @@ void handleCommand(String line, bool fromBle) {
       say("OK loc " + locCity + " src=" + locSrc);
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>|BYE|CONNECT|SEC <pin>|SECDONE 0-1)");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD CLOUD [ON|OFF|NEWKEY] (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>|BYE|CONNECT|SEC <pin>|SECDONE 0-1)");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST eyes";   // the built-in face first, then the cloud animations
@@ -545,6 +553,7 @@ void idleTick();
 void secTick();
 
 void service() {
+  cloudTick();
   secTick();
   idleTick();
   locTick();
@@ -552,7 +561,18 @@ void service() {
   otaTick();   // runs from every loop that services commands, not just loop(): the player never returns to loop()
   pollSerial();
   char b[CMD_LEN];
-  while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) handleCommand(String(b + 1), b[0] == 'B');
+  while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) {
+    String line(b + 1);
+    if (b[0] == 'C') {   // from the internet: everything except changing the Wi-Fi and the cable-only test tools
+      String w = line;
+      w.trim();
+      int sp = w.indexOf(' ');
+      if (sp > 0) w = w.substring(0, sp);
+      w.toUpperCase();
+      if (w == "WIFI" || w == "FORGET" || w == "SCRIPT" || w == "BLESIM" || w == "HELLO") { say("ERR not allowed over the internet"); continue; }
+    }
+    handleCommand(line, b[0] == 'B');
+  }
 }
 
 bool pendingRequest() { return reqGame || reqAnim.length() || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest || reqLoc || reqPair || secAsk || secDone; }
@@ -1939,10 +1959,11 @@ void runGamesMenu() {
   else if (pick >= 2 && pick < n - 1) reqGame = GAME_CLOUD_BASE + (pick - 2);
 }
 
-// Info: first the QR code that opens the app, a tap shows the details; closes after 10 s without a touch.
+// Info: 3 pages, a tap moves on: the QR code that opens the app, the link code for internet control, the details.
+// Closes after 10 s without a touch.
 void showInfo() {
   String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("no WiFi");
-  bool details = false;
+  int page = 0;
   uint32_t last = millis();
   evPress = evTap = evHold = evLong = false;
   modeStr = "info";
@@ -1951,8 +1972,14 @@ void showInfo() {
     touchUpdate();
     evPress = evLong = false;
     if (pendingRequest() || take(evHold)) break;
-    if (take(evTap)) { details = !details; last = millis(); say(String("EVT info=") + (details ? "details" : "qr")); }
-    if (details) infoScreen(FW_VERSION, bleName.c_str(), pairedCount(), ip.c_str());
+    if (take(evTap)) {
+      page = (page + 1) % 3;
+      last = millis();
+      say(String("EVT info=") + (page == 0 ? "qr" : (page == 1 ? "link" : "details")));
+      if (page == 1) makeLinkQr();
+    }
+    if (page == 2) infoScreen(FW_VERSION, bleName.c_str(), pairedCount(), ip.c_str());
+    else if (page == 1) linkScreen(cloudState());
     else qrInfoScreen(FW_VERSION);
     delay(40);
   }
@@ -2240,6 +2267,10 @@ void runEyes(uint32_t maxMs) {
 }
 
 void setup() {
+  // USB serial: the default 256-byte output buffer with a 100 ms timeout dropped a long reply now and then (~1 in 200
+  // STATUS) when the PC was slow to collect it; a reply now always fits the buffer.
+  Serial.setTxBufferSize(4096);
+  Serial.setTxTimeoutMs(250);
   Serial.begin(115200);
   pinMode(PIN_TOUCH, INPUT_PULLDOWN);
   Wire.begin(PIN_SDA, PIN_SCL);
@@ -2265,6 +2296,7 @@ void setup() {
   locSrc = prefs.getString("locsrc", prefs.isKey("city") ? "manual" : "default");
   tzOffset = prefs.getInt("tz", tzOffset);
   loadCachedLists();
+  cloudInit();
   startBLE();
   Serial.println("EyeBot " FW_VERSION " ready, BLE name " + bleName);
   bootAnimation(FW_VERSION);

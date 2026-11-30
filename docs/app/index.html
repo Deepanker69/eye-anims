@@ -111,6 +111,9 @@
   #welcome { display:none; text-align:center; border-color:var(--ok); border-top-color:var(--ok); }
   #welcome button { width:100%; min-height:70px; font-size:1.3rem; margin-top:10px; }
   .lock { display:none; } .lock.on { display:inline-flex; border-color:var(--ok); }
+  #scanBox { position:fixed; inset:0; z-index:40; display:none; background:rgba(10,6,30,.92); padding:20px; overflow:auto; }
+  #scanBox .inner { max-width:480px; margin:0 auto; }
+  #scanVideo { width:100%; border-radius:16px; background:#000; border:3px solid var(--line); }
   #log { height:150px; overflow:auto; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; color:var(--muted);
     background:var(--bg); border:2px solid var(--line); border-radius:14px; padding:10px; white-space:pre-wrap; }
   #log .tx { color:#7aa2ff; } #log .err { color:var(--bad); }
@@ -138,8 +141,9 @@
     <div><h1>EyeBot</h1><div class="sub" id="fwline">Not connected</div></div>
   </header>
 
-  <div class="card" id="banner" role="alert">
-    This browser can't use Bluetooth. Open this page in <b>Chrome</b> on Android or desktop (or Edge). iPhone Safari doesn't support Web Bluetooth.
+  <div class="card" id="banner" role="status">
+    This browser has no Bluetooth (iPhone Safari, for example). No problem: <b>connect over the internet</b> ☁️ below.
+    The first time, link this phone with the robot’s link code (on the robot: hold → Info → tap once).
   </div>
 
   <section class="card" id="welcome">
@@ -148,11 +152,26 @@
     <button class="primary" id="btnWelcome">✨ Connect</button>
   </section>
 
+  <div id="scanBox" role="dialog" aria-label="Scan the link code">
+    <div class="inner card">
+      <h2><span class="ico">📷</span>Scan the robot’s link code</h2>
+      <div class="sub">On the robot: hold the sensor → <b>Info</b> → tap once. Point the camera at the code that says “Internet link”.</div>
+      <video id="scanVideo" playsinline muted></video>
+      <div class="sub" id="scanMsg" style="margin-top:8px"></div>
+      <label for="linkPaste">…or paste a link code</label>
+      <div class="row"><input id="linkPaste" placeholder="EB1.xxxxxxxxxxxxxxxxxxxxxx" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button id="linkPasteGo" style="flex:0 0 auto">Link</button></div>
+      <div class="row" style="margin-top:12px"><button id="scanClose" class="danger">Close</button></div>
+    </div>
+  </div>
+
   <section class="card c-conn">
     <h2><span class="ico">🔗</span>Connection</h2>
     <div class="row">
       <span class="chip off" id="chip"><span class="dot"></span><span id="chipText">Disconnected</span></span>
       <button class="primary" id="btnConnect">✨ Connect to EyeBot</button>
+      <button id="btnCloud" hidden>☁️ Connect over internet</button>
+      <button id="btnScan">📷 Link for internet</button>
       <button id="btnDisconnect" disabled>Disconnect</button>
       <span class="chip lock" id="lockChip" title="The Bluetooth link to the robot is encrypted">🔒 Encrypted</span>
     </div>
@@ -282,6 +301,7 @@
 <div id="toast" role="status"></div>
 
 <script src="protocol.js"></script>
+<script src="cloud.js"></script>
 <script>
 (() => {
   const SVC = '7e5a0001-eb0b-4a6e-9c1e-3d1f5c0e1a01';
@@ -357,6 +377,7 @@
     pairUi('');
     toast('Connected 🤖');
     send('STATUS', true); send('LIST', true);
+    if (rx) send('CLOUD', true);   // over Bluetooth: fetch the link code so this phone also works over the internet
     clearInterval(poll); poll = setInterval(() => { if (window.EyeBridge && window.EyeBridge.polling !== false) send('STATUS', true); }, 4000);
   }
 
@@ -364,13 +385,15 @@
     bus.dispatchEvent(new CustomEvent('conn', { detail: on }));
     $('chip').className = 'chip ' + (on ? 'on' : 'off');
     $('chipText').textContent = on ? 'Connected' + (name ? ' · ' + name : '') : 'Disconnected';
-    $('btnConnect').disabled = on;
+    $('btnConnect').disabled = on || !navigator.bluetooth;
+    $('btnCloud').disabled = on;
     $('btnDisconnect').disabled = !on;
     if (on) $('welcome').style.display = 'none';
     $('lockChip').classList.remove('on');
     for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     document.querySelectorAll('.cloudgame').forEach(b => { b.disabled = !on; });
+    if (on && cloudConn) for (const id of ['btnWifi', 'btnForget', 'btnUnpair']) $(id).disabled = true;   // not over the internet
     if (!on) {
       $('fwline').textContent = 'Not connected';
       pairUi('');
@@ -381,14 +404,84 @@
 
   // ---- sending ----
   function send(cmd, quiet) {
-    if (!rx) return Promise.resolve();
-    if (!quiet) log('> ' + cmd.replace(/^(WIFI [^|]*\|).*/, '$1••••'), 'tx');
+    if (!rx && !cloudConn) return Promise.resolve();
+    if (!quiet) log('> ' + cmd.replace(/^(WIFI [^|]*\|).*/, '$1••••') + (rx ? '' : '  ☁️'), 'tx');
     chain = chain.then(async () => {
+      if (!rx) { await cloudConn.send(cmd); return; }
       for (const part of P.chunk(cmd + '\n', 20)) {
         if (rx.writeValueWithResponse) await rx.writeValueWithResponse(part); else await rx.writeValue(part);
       }
     }).catch(e => { log('send failed: ' + e.message, 'err'); toast('Send failed'); });
     return chain;
+  }
+
+  // ---- internet control (cloud.js): link code kept in this browser ----
+  let cloudConn = null;
+  function linkCode() { try { return localStorage.getItem('eyebotLink') || ''; } catch (e) { return ''; } }
+  function showCloudButton() { $('btnCloud').hidden = !linkCode(); }
+  function saveLink(code, quietly) {
+    if (!window.EyeCloud.parseCode(code)) return false;
+    const was = linkCode();
+    try { localStorage.setItem('eyebotLink', code); } catch (e) {}
+    showCloudButton();
+    if (!quietly && was !== code) toast('☁️ This phone can now also control the robot over the internet');
+    return true;
+  }
+  async function connectCloud() {
+    const key = window.EyeCloud.parseCode(linkCode());
+    if (!key) { openScanner(); return; }
+    if (rx || cloudConn) return;
+    $('btnCloud').disabled = true; $('chipText').textContent = 'Connecting over the internet...';
+    try {
+      cloudConn = await window.EyeCloud.connect(key, handleLine, { WebSocket: window.__eyeWebSocket });
+    } catch (e) { cloudConn = null; $('btnCloud').disabled = false; $('chipText').textContent = 'Disconnected'; toast('Internet: ' + e.message); return; }
+    cloudConn.onclose = () => { if (cloudConn) { cloudConn = null; setConnected(false); toast('Internet connection closed'); } };
+    chain = Promise.resolve();
+    setConnected(true, 'internet ☁️');
+    log('connected over the internet');
+    let answered = false;
+    const watch = m => { if (m.detail.type === 'status') answered = true; };
+    bus.addEventListener('msg', watch);
+    onAuthed();
+    setTimeout(() => { bus.removeEventListener('msg', watch); if (cloudConn && !answered) toast('The robot did not answer: is it switched on and on Wi-Fi?'); }, 9000);
+  }
+
+  // ---- link-code scanner (camera + jsQR, loaded on demand) ----
+  let scanStream = null, scanTimer = null;
+  function loadJsQR() {
+    if (window.jsQR) return Promise.resolve();
+    return new Promise((ok, bad) => { const sc = document.createElement('script'); sc.src = 'jsqr.js'; sc.onload = ok; sc.onerror = bad; document.head.appendChild(sc); });
+  }
+  function closeScanner() {
+    clearInterval(scanTimer); scanTimer = null;
+    if (scanStream) scanStream.getTracks().forEach(t => t.stop());
+    scanStream = null;
+    $('scanBox').style.display = 'none';
+  }
+  function linked(code) {
+    if (!saveLink(code)) { toast('That is not an EyeBot link code'); return; }
+    closeScanner();
+    if (!rx) connectCloud();
+  }
+  async function openScanner() {
+    $('scanBox').style.display = 'block'; $('scanMsg').textContent = 'Starting the camera...';
+    try {
+      await loadJsQR();
+      scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      const v = $('scanVideo'); v.srcObject = scanStream; await v.play();
+      $('scanMsg').textContent = 'Looking for the code... hold the phone 10-15 cm from the robot.';
+      const cv = document.createElement('canvas'), g = cv.getContext('2d', { willReadFrequently: true });
+      scanTimer = setInterval(() => {
+        if (!v.videoWidth) return;
+        cv.width = v.videoWidth; cv.height = v.videoHeight; g.drawImage(v, 0, 0);
+        const img = g.getImageData(0, 0, cv.width, cv.height);
+        const r = window.jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+        if (r && r.data) {
+          if (/^EB1\./.test(r.data)) linked(r.data);
+          else if (/eye-anims\/app/.test(r.data)) $('scanMsg').textContent = 'That is the app code. On the robot, tap once more to show the “Internet link” code.';
+        }
+      }, 250);
+    } catch (e) { $('scanMsg').textContent = 'Camera not available (' + (e.name || e.message) + '). You can paste the link code below.'; }
   }
 
   // ---- receiving ----
@@ -411,6 +504,7 @@
     else if (m.type === 'ok' && m.text.startsWith('loc ')) { toast(m.text === 'loc auto' ? 'Finding the city...' : 'Location saved: ' + m.text.slice(4).replace(/ src=.*/, '')); send('WEATHER', true); send('STATUS', true); }
     else if (m.type === 'weather') showWeather(m.data);
     else if (m.type === 'ok' && m.text === 'unpaired') toast('All phones forgotten');
+    else if (m.type === 'cloud') { if (m.data.code && rx) saveLink(m.data.code); }
     else if (m.type === 'err') toast(/AUTH <pin>/.test(m.text) ? 'This robot has old firmware: update it with the USB cable' : m.text);
     else if (m.type === 'event') {
       if (m.data.wifi === 'ok') { toast('Wi-Fi connected: ' + m.data.ip); confetti(120); }
@@ -536,7 +630,7 @@
       b.className = 'cloudgame';
       b.textContent = '🕹️ ' + g.title + ' 📶';
       b.title = 'Downloads over the robot’s Wi-Fi when you play';
-      b.disabled = !rx;
+      b.disabled = !(rx || cloudConn);
       b.onclick = () => send('GAME ' + g.id);
       box.appendChild(b);
     }
@@ -570,10 +664,20 @@
   function wire() {
     if (!navigator.bluetooth) { $('banner').style.display = 'block'; $('btnConnect').disabled = true; }
     $('btnConnect').onclick = connect;
-    $('btnWelcome').onclick = connect;
-    if (/[?&]qr\b/.test(location.search) && navigator.bluetooth) $('welcome').style.display = 'block';   // opened from the robot's QR code
+    // the welcome card (opened from the robot's QR code): Bluetooth if this browser has it, otherwise the internet
+    $('btnWelcome').onclick = () => navigator.bluetooth ? connect() : connectCloud();
+    if (!navigator.bluetooth) $('btnWelcome').textContent = linkCode() ? '☁️ Connect over internet' : '📷 Scan the robot\u2019s link code';
+    if (/[?&]qr\b/.test(location.search)) $('welcome').style.display = 'block';
+    $('btnCloud').onclick = connectCloud;
+    $('btnScan').onclick = openScanner;
+    $('scanClose').onclick = closeScanner;
+    $('linkPasteGo').onclick = () => linked($('linkPaste').value.trim());
+    showCloudButton();
     $('btnPair').onclick = hello;
-    $('btnDisconnect').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
+    $('btnDisconnect').onclick = () => {
+      if (device && device.gatt.connected) device.gatt.disconnect();
+      if (cloudConn) { const c = cloudConn; cloudConn = null; c.close(); setConnected(false); }
+    };
     $('btnWifi').onclick = () => {
       try { send(P.wifiCommand($('ssid').value.trim(), $('pass').value)); $('pass').value = ''; }
       catch (e) { toast(e.message); }
@@ -626,7 +730,7 @@
     window.EyeBridge = {
       bus, send, toast, confetti, log, polling: true,
       queue(fn) { const p = chain.then(fn); chain = p.catch(() => {}); return p; },
-      connected: () => !!rx,
+      connected: () => !!(rx || cloudConn),
       pausePoll(pause) { this.polling = !pause; }
     };
     setConnected(false);

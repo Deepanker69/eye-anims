@@ -13,6 +13,7 @@
   const dec = new TextDecoder();
 
   function notify(line) {
+    if (cloud.viaCloud) return cloud.reply(line);
     const bytes = new TextEncoder().encode(line + '\n');
     for (let i = 0; i < bytes.length; i += 20) {
       const piece = bytes.slice(i, i + 20);
@@ -42,13 +43,14 @@
         else notify('EVT pair=refused');
       }, 300);
     }
-    if (!state.authed) return notify('ERR locked: send HELLO <token>');
+    if (!state.authed && !cloud.viaCloud) return notify('ERR locked: send HELLO <token>');
     switch (cmd) {
       case 'STATUS': return notify('STATUS v=0.4.0 wifi=1 ssid=Mock Net ip=1.2.3.4 rssi=-50 mode=anim:eyes anims=3 city=Pune locsrc=manual bright=255 flip=0' +
         ' night=' + state.night + ' nightfrom=' + state.nightfrom + ' nightto=' + state.nightto + ' nightnow=0 phones=' + state.phones.length +
         ' touch=0 best_flappy=0 best_dino=0 games=2 heap=100000 up=5 sleep=45 asleep=0 autoupdate=' + (state.autoupdate ? 1 : 0) + ' part=app0 ota=valid');
       case 'LIST': return notify('LIST eyes,happy,love');
       case 'UNPAIR': state.phones = []; return notify('OK unpaired');
+      case 'CLOUD': return notify('CLOUD on=1 state=2 code=' + state.linkCode);
       case 'LOC': {
         state.locs = (state.locs || []).concat(arg);
         if (arg.toUpperCase() === 'AUTO') { notify('OK loc auto'); return setTimeout(() => notify('EVT loc=auto city=Udaipur'), 60); }
@@ -105,4 +107,53 @@
     addEventListener: (ev, f) => { (listeners[ev] = listeners[ev] || []).push(f); }
   };
   Object.defineProperty(navigator, 'bluetooth', { value: { requestDevice: async () => device }, configurable: true });
+
+  // ---- a fake MQTT broker + the robot's internet side (same encryption as the firmware, via docs/app/cloud.js) ----
+  state.linkCode = 'EB1.AAECAwQFBgcICQoLDA0ODw';     // key bytes 0..15
+  state.cloudCmds = [];
+  const cloud = { viaCloud: false, socket: null, derived: null, out: Promise.resolve() };
+  const te = new TextEncoder(), td = new TextDecoder();
+  const mstr = x => { const b = te.encode(x); return [b.length >> 8, b.length & 255, ...b]; };
+  const mpkt = (type, body) => { const l = []; let n = body.length; do { let x = n % 128; n = Math.floor(n / 128); if (n) x |= 128; l.push(x); } while (n); return new Uint8Array([type, ...l, ...body]); };
+  cloud.reply = line => {
+    const ws = cloud.socket, d = cloud.derived;
+    if (!ws || !d) return;
+    cloud.out = cloud.out.then(async () => {
+      const p = await window.EyeCloud.seal(d, 'out', line);
+      ws.deliver(mpkt(0x30, [...mstr(d.topicOut), ...p]));
+    });
+  };
+  class FakeWS {
+    constructor(url, proto) { this.url = url; this.proto = proto; cloud.socket = this; state.brokerUrl = url; setTimeout(() => this.onopen && this.onopen(), 5); }
+    deliver(bytes) { setTimeout(() => this.onmessage && this.onmessage({ data: bytes.buffer }), 1); }
+    close() { if (cloud.socket === this) cloud.socket = null; setTimeout(() => this.onclose && this.onclose(), 1); }
+    async send(bytes) {
+      bytes = new Uint8Array(bytes);
+      const type = bytes[0] >> 4;
+      let i = 1, mul = 1, len = 0, b;
+      do { b = bytes[i++]; len += (b & 127) * mul; mul *= 128; } while (b & 128);
+      const body = bytes.slice(i, i + len);
+      if (type === 1) this.deliver(new Uint8Array([0x20, 2, 0, 0]));                 // CONNECT -> CONNACK
+      else if (type === 8) {                                                        // SUBSCRIBE -> SUBACK
+        cloud.derived = await window.EyeCloud.derive(window.EyeCloud.parseCode(state.linkCode));
+        this.deliver(new Uint8Array([0x90, 3, body[0], body[1], 0]));
+      } else if (type === 3) {                                                      // PUBLISH from the app
+        const tl = (body[0] << 8) | body[1], topic = td.decode(body.slice(2, 2 + tl));
+        const d = cloud.derived || await window.EyeCloud.derive(window.EyeCloud.parseCode(state.linkCode));
+        if (topic !== d.topicIn) return;
+        const qos = (bytes[0] >> 1) & 3;                                            // QoS 1: skip the packet id
+        if (qos) state.qos1 = (state.qos1 || 0) + 1;
+        const m = await window.EyeCloud.open(d, 'in', body.slice(2 + tl + (qos ? 2 : 0)));
+        if (!m) return;
+        state.cloudCmds.push(m.line);
+        const w = m.line.split(' ')[0].toUpperCase();
+        cloud.viaCloud = true;
+        try {
+          if (['WIFI', 'FORGET', 'SCRIPT', 'BLESIM', 'HELLO'].includes(w)) notify('ERR not allowed over the internet');
+          else handle(m.line);
+        } finally { cloud.viaCloud = false; }
+      } else if (type === 14) this.close();                                         // DISCONNECT
+    }
+  }
+  window.__eyeWebSocket = FakeWS;
 })();

@@ -55,6 +55,8 @@ DRIVER = r"""
     const token = localStorage.getItem('eyebotToken');
     ok('token kept in the browser', /^[0-9a-f]{32}$/.test(token || ''), token);
     ok('status shows up', await waitFor(() => $('sCity').textContent === 'Pune'));
+    ok('over Bluetooth the app also saves the internet link code', await waitFor(() => localStorage.getItem('eyebotLink') === M.linkCode), localStorage.getItem('eyebotLink'));
+    ok('"Connect over internet" button appears', await waitFor(() => !$('btnCloud').hidden));
     ok('paired phones shown', await waitFor(() => $('sPhones').textContent === '1'), $('sPhones').textContent);
     ok('weather tile filled', await waitFor(() => $('wxTemp').textContent.includes('31')));
     ok('animations listed', await waitFor(() => document.querySelectorAll('#anims button').length === 3));
@@ -161,6 +163,32 @@ DRIVER = r"""
     ok('encrypted pairing unlocks', await waitFor(() => M.authed && $('pairBox').style.display === 'none'));
     ok('"Encrypted" badge shown', await waitFor(() => $('lockChip').classList.contains('on')));
     obs.disconnect();
+
+    // ---------------- internet control (fake broker, real MQTT + encryption code) ----------------
+    $('btnDisconnect').click();
+    ok('Bluetooth disconnected', await waitFor(() => $('chipText').textContent === 'Disconnected'));
+    $('btnCloud').click();
+    ok('connects over the internet', await waitFor(() => /^Connected.*internet/.test($('chipText').textContent)), $('chipText').textContent);
+    ok('uses the public broker over secure WebSocket', /^wss:\/\/broker\.hivemq\.com:8884\/mqtt$/.test(M.brokerUrl || ''), M.brokerUrl);
+    ok('robot status arrives over the internet', await waitFor(() => M.cloudCmds.includes('STATUS') && $('sCity').textContent === 'Pune'));
+    [...document.querySelectorAll('#anims button')].find(b => b.dataset.name === 'love').click();
+    ok('PLAY goes over the internet', await waitFor(() => M.cloudCmds.includes('PLAY love')));
+    ok('Wi-Fi settings disabled over the internet', $('btnWifi').disabled && $('btnForget').disabled);
+    ok('the command went over the internet, not Bluetooth', M.cloudCmds.filter(c => c === 'PLAY love').length === M.commands.filter(c => c === 'PLAY love').length);
+    $('btnDisconnect').click();
+    ok('internet disconnect', await waitFor(() => $('chipText').textContent === 'Disconnected'));
+
+    // a phone without the link code: scanner opens; camera is unavailable headless, so paste the code
+    localStorage.removeItem('eyebotLink');
+    $('btnScan').click();
+    ok('scanner opens', getComputedStyle($('scanBox')).display === 'block');
+    ok('without a camera it offers pasting', await waitFor(() => /paste/i.test($('scanMsg').textContent), 10000), $('scanMsg').textContent);
+    $('linkPaste').value = 'EB1.not-a-code'; $('linkPasteGo').click();
+    ok('a wrong code is refused', localStorage.getItem('eyebotLink') === null && getComputedStyle($('scanBox')).display === 'block');
+    $('linkPaste').value = M.linkCode; $('linkPasteGo').click();
+    ok('the right code links and connects over the internet', await waitFor(() => /^Connected.*internet/.test($('chipText').textContent) && localStorage.getItem('eyebotLink') === M.linkCode));
+    ok('scanner closed', getComputedStyle($('scanBox')).display === 'none');
+    $('btnDisconnect').click();
   } catch (e) { ok('driver crashed', false, e && e.stack || e); }
   await fetch('/result', { method: 'POST', body: JSON.stringify(checks) });
 })();
@@ -189,7 +217,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send((ROOT / "tests" / "mock_device.js").read_bytes(), "text/javascript")
         elif p == "/driver.js":
             self.send(DRIVER.encode(), "text/javascript")
-        elif p in ("/protocol.js", "/update.js", "/manifest.webmanifest", "/icon.svg"):
+        elif p in ("/protocol.js", "/cloud.js", "/jsqr.js", "/update.js", "/manifest.webmanifest", "/icon.svg"):
             ct = "text/javascript" if p.endswith(".js") else ("image/svg+xml" if p.endswith(".svg") else "application/json")
             self.send((APP / p[1:]).read_bytes(), ct)
         else:

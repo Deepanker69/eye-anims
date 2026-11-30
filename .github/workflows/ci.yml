@@ -30,8 +30,10 @@ jobs:
         run: python tools/make_qr.py --check
       - name: Animation library quality gate
         run: python tests/test_pack.py
-      - name: App protocol
-        run: node tests/test_protocol.js
+      - name: App protocol + internet-control encryption
+        run: |
+          node tests/test_protocol.js
+          node tests/test_cloud.js
       - name: Animation codec (JS) + cross-check with Python
         run: |
           node tests/test_anim.js

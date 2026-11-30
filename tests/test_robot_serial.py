@@ -188,7 +188,7 @@ def main():
     else:
         print("      (skipped QR decode: pip install opencv-python-headless)")
     d.send("TAP")
-    check("tap on Info shows the details", d.wait(lambda l: l.startswith("EVT info="), 5) == "EVT info=details")
+    check("tap on Info shows the next page (internet link code)", d.wait(lambda l: l.startswith("EVT info="), 5) == "EVT info=link")
     d.cmd("EYES", "OK eyes")
 
     # ---------- night mode ----------

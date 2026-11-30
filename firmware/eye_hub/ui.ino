@@ -327,6 +327,27 @@ void setupScreen(const char *ble, bool authed) {
   display.display();
 }
 
+// Info, second page: the link code (QR made on the robot, see cloud.ino) that lets a phone control it over the internet.
+// state: 0 off, 1 connecting, 2 online.
+void linkScreen(int state) {
+  display.clearDisplay();
+  display.fillRect(0, 0, 64, 64, W_);
+  if (linkQrN) {
+    int px = 2, off = (64 - linkQrN * px) / 2;
+    for (int y = 0; y < linkQrN; y++)
+      for (int x = 0; x < linkQrN; x++)
+        if (linkQr[y * linkQrN + x]) display.fillRect(off + x * px, off + y * px, px, px, B_);
+  }
+  display.setTextSize(1);
+  display.setTextColor(W_);
+  display.setCursor(70, 2); display.print("Internet");
+  display.setCursor(70, 12); display.print("link:");
+  display.setCursor(70, 26); display.print("scan it");
+  display.setCursor(70, 36); display.print("in the app");
+  display.setCursor(70, 54); display.print(state == 2 ? "online" : (state == 1 ? "offline" : "off"));
+  display.display();
+}
+
 // Info, first page: the QR code that opens the app.
 void qrInfoScreen(const char *version) {
   uint32_t t = millis();
