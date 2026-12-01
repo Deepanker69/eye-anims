@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_cloud_games_serial import Dev, check  # noqa: E402
-from local_settings import wifi_creds  # noqa: E402
+from local_settings import wifi_creds, extra_networks  # noqa: E402
 import test_cloud_games_serial as T  # noqa: E402
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "COM9"
@@ -38,6 +38,11 @@ def main():
         if d.cmd("PING", "PONG", 2) == "PONG":
             break
     d.cmd("SET sleep 0", "OK sleep")
+    extras = extra_networks()             # e.g. the phone hotspot: forgotten for the test, put back afterwards
+    for x, _ in extras:
+        d.cmd(f"FORGET {x}", "OK")
+    if nets(d) != [ssid]:
+        d.send(f"WIFI {ssid}|{pw}"); online(d)
     try:
         check("starts with the real network saved", nets(d)[:1] == [ssid], nets(d))
         d.send("WIFI GhostHotspot1|password1")
@@ -85,9 +90,11 @@ def main():
     finally:
         for g in ("GhostHotspot1", "GhostHotspot2", "GhostHotspot3"):
             d.cmd(f"FORGET {g}", "OK")
-        if nets(d) != [ssid]:
-            d.send(f"WIFI {ssid}|{pw}"); online(d)
-        check("cleaned up: only the real network is saved", nets(d) == [ssid], nets(d))
+        for x, xp in extras:                  # put the extra networks back, the real one stays newest
+            d.send(f"WIFI {x}|{xp}"); online(d)
+        d.send(f"WIFI {ssid}|{pw}"); online(d)
+        want = [ssid] + [x for x, _ in reversed(extras)][:2]
+        check("cleaned up: the saved networks are as before", nets(d) == want, f"{nets(d)} vs {want}")
         time.sleep(3)
         check("and the robot is online", d.status().get("wifi") == "1")
         d.cmd("SET sleep 30", "OK sleep")

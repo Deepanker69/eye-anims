@@ -285,6 +285,48 @@ String netsLine() {   // NETS count=2 list=Home|Hotspot   (names cannot contain 
 
 bool haveCreds() { return netCount() > 0; }
 
+bool wifiConnecting = false;   // connectWiFi() is running (it does its own scanning)
+
+// From service(), in every mode (eyes, sleep, clock, games): when the Wi-Fi is lost, scan every 30 s and join the best
+// saved network in range (e.g. back to the home Wi-Fi when the phone hotspot goes away). The ESP32's own
+// auto-reconnect only retries the network it lost, so it is switched off.
+void wifiKeepAlive() {
+  if (!wifiTried || wifiConnecting || !haveCreds()) return;
+  if (WiFi.status() == WL_CONNECTED) {
+    if (wifiScanning) { wifiScanning = false; WiFi.scanDelete(); }
+    if (!wifiUp) {                               // (re)connected in the background
+      wifiUp = true;
+      say("EVT wifi=ok ip=" + WiFi.localIP().toString() + " ssid=" + WiFi.SSID());
+      startTime();
+    }
+    return;
+  }
+  if (wifiUp) {                                  // just lost it
+    wifiUp = false;
+    say("EVT wifi=lost");
+    lastWifiTry = millis() - 27000;              // first look in ~3 s
+  }
+  if (!wifiScanning && millis() - lastWifiTry > 30000) {
+    lastWifiTry = millis();
+    WiFi.disconnect();
+    WiFi.scanNetworks(true);
+    wifiScanning = true;
+  } else if (wifiScanning && WiFi.scanComplete() == WIFI_SCAN_FAILED) {   // radio busy: try again soon
+    wifiScanning = false;
+    WiFi.scanDelete();
+    lastWifiTry = millis() - 25000;
+  } else if (wifiScanning && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {  // scan done: join the best saved one
+    wifiScanning = false;
+    int found = WiFi.scanComplete(), order[MAX_NETS];
+    int k = netOrder(found < 0 ? 0 : found, order);
+    WiFi.scanDelete();
+    int i = k ? order[0] : 0;
+    String ss = netSsid(i), ps = netPass(i);
+    say("EVT wifi=scan seen=" + String(found < 0 ? 0 : found) + " saved_in_range=" + String(k) + " try=" + ss);
+    WiFi.begin(ss.c_str(), ps.c_str());
+  }
+}
+
 // After a scan (n results): saved networks in range, strongest first; a just-added one goes first. Returns how many.
 int netOrder(int n, int *order) {
   int k = 0, rssi[MAX_NETS];
@@ -624,6 +666,7 @@ void idleTick();
 void secTick();
 
 void service() {
+  wifiKeepAlive();
   cloudTick();
   secTick();
   idleTick();
@@ -691,9 +734,12 @@ void waitService(uint32_t ms) {
 // ---------- Wi-Fi / network ----------
 // Looks for the saved networks and joins the strongest one in range (a just-added one is tried first).
 bool connectWiFi() {
+  wifiConnecting = true;
+  struct Done { ~Done() { wifiConnecting = false; } } done;
   modeStr = "wifi";
   connectingFrame("looking for WiFi...");
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);         // wifiKeepAlive() decides which saved network to rejoin
   WiFi.setTxPower(WIFI_POWER_8_5dBm);  // many C3 Super Minis fail to join at full power
   WiFi.disconnect();
   uint32_t t0 = millis();
@@ -2416,27 +2462,10 @@ void loop() {
     return;
   }
   if (WiFi.status() != WL_CONNECTED) {
-    wifiUp = false;
     if (!wifiTried) {                       // first try: show the connecting screen
       wifiTried = true;
       lastWifiTry = millis();
       if (connectWiFi()) return;
-    } else if (!wifiScanning && millis() - lastWifiTry > 30000) {   // later: look again quietly in the background
-      lastWifiTry = millis();
-      WiFi.disconnect();
-      WiFi.scanNetworks(true);
-      wifiScanning = true;
-    } else if (wifiScanning && WiFi.scanComplete() == WIFI_SCAN_FAILED) {   // failed (radio busy): try again soon
-      wifiScanning = false;
-      WiFi.scanDelete();
-      lastWifiTry = millis() - 25000;
-    } else if (wifiScanning && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {   // scan done: join the best saved one
-      wifiScanning = false;
-      int found = WiFi.scanComplete(), order[MAX_NETS];
-      int k = netOrder(found < 0 ? 0 : found, order);
-      WiFi.scanDelete();
-      int i = k ? order[0] : 0;
-      if (netCount()) { String ss = netSsid(i), ps = netPass(i); WiFi.begin(ss.c_str(), ps.c_str()); }
     }
     runEyes(5000);                          // offline the eyes still live; come back to check the Wi-Fi
     return;
