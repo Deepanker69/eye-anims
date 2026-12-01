@@ -12,3 +12,4 @@
 #define IC_DINO 5
 #define IC_CLOUDGAME 6
 #define IC_BACK 7
+#define IC_CLAUDE 8         // Claude usage: a little sparkle

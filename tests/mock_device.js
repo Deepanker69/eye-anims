@@ -5,7 +5,7 @@
   const SVC = '7e5a0001-eb0b-4a6e-9c1e-3d1f5c0e1a01', RX = '7e5a0002-eb0b-4a6e-9c1e-3d1f5c0e1a01',
         TX = '7e5a0003-eb0b-4a6e-9c1e-3d1f5c0e1a01';
   const state = window.__mock = {
-    authed: false, phones: [], touch: 'tap', nets: ['Mock Net'], pairPrompts: 0, commands: [], played: [],
+    authed: false, phones: [], touch: 'tap', notify: true, battery: false, nets: ['Mock Net'], pairPrompts: 0, commands: [], played: [],
     autoupdate: true, otaError: null, otaNewer: true, night: 1, nightfrom: 23, nightto: 7, connects: 0
   };
   const txListeners = [];
@@ -46,7 +46,7 @@
     if (!state.authed && !cloud.viaCloud) return notify('ERR locked: send HELLO <token>');
     switch (cmd) {
       case 'STATUS': return notify('STATUS v=0.4.0 wifi=1 ssid=Mock Net ip=1.2.3.4 rssi=-50 mode=anim:eyes anims=3 nets=' + state.nets.length + ' city=Pune locsrc=manual bright=255 flip=0' +
-        ' night=' + state.night + ' nightfrom=' + state.nightfrom + ' nightto=' + state.nightto + ' nightnow=0 phones=' + state.phones.length +
+        ' night=' + state.night + ' nightfrom=' + state.nightfrom + ' nightto=' + state.nightto + ' nightnow=0 phones=' + state.phones.length + ' notify=' + (state.notify ? 1 : 0) + ' notifyall=0 battery=' + (state.battery ? 1 : 0) + ' bat=' + (state.battery ? 76 : -1) + ' chg=0 claude=42,13,5' +
         ' touch=0 best_flappy=0 best_dino=0 games=2 heap=100000 up=5 sleep=45 asleep=0 autoupdate=' + (state.autoupdate ? 1 : 0) + ' part=app0 ota=valid');
       case 'LIST': return notify('LIST eyes,happy,love');
       case 'UNPAIR': state.phones = []; return notify('OK unpaired');
@@ -69,6 +69,7 @@
         if (!mm) return notify('ERR use: SET <key> <value>');
         if (mm[1] === 'autoupdate') state.autoupdate = mm[2] === '1';
         if (['night', 'nightfrom', 'nightto'].includes(mm[1])) state[mm[1]] = +mm[2];
+        if (mm[1] === 'notify' || mm[1] === 'battery') state[mm[1]] = mm[2] === '1';
         return notify('OK ' + mm[1] + ' ' + mm[2]);
       }
       case 'UPDATE': {

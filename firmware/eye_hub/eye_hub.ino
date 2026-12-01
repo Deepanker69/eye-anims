@@ -170,6 +170,15 @@ volatile uint16_t secHandle = 0;
 volatile int8_t secDone = 0;         // set by the BLE task: 1 = link encrypted + authenticated, -1 = pairing failed
 volatile bool secPending = false;    // pairing / encryption running on this link
 volatile bool bleSecure = false;     // this link is encrypted + authenticated
+volatile uint16_t secDoneHandle = 0;    // link whose encryption just finished (iPhone notifications start there)
+bool inGame = false;                     // messages wait until the game ends; calls interrupt it
+// shared with notify.ino / battery.ino (Arduino tabs after this one cannot be seen from here)
+bool notifyOn = true, notifyAll = false, ancsReady = false;
+volatile bool callActive = false, ancsWant = false;   // a call is ringing; iPhone notifications should be set up
+volatile uint16_t ancsHandle = 0;
+bool askPending = false;                             // Claude Code is waiting for allow / deny (notify.ino)
+bool batOn = false, batChg = false;
+int batMv = 0, batPct = -1;                          // -1 = no battery / battery reading off
 volatile uint32_t secStart = 0;
 bool secSim = false, secFresh = false;
 String helloLater = "";              // a HELLO that arrived while the pairing was running
@@ -469,6 +478,9 @@ void sendStatus() {
   s += " bonds=" + String(NimBLEDevice::getNumBonds());
   s += " secure=" + String(bleSecure ? 1 : 0);
   s += " cloud=" + String(cloudState());
+  s += " notify=" + String(notifyOn ? 1 : 0) + " notifyall=" + String(notifyAll ? 1 : 0) + " ancs=" + String(ancsReady ? 1 : 0);
+  s += " battery=" + String(batOn ? 1 : 0) + " bat=" + batStatus() + " batmv=" + String(batMv) + " chg=" + String(batChg ? 1 : 0);
+  s += " claude=" + claudeStatus();
   s += " touch=" + String(digitalRead(PIN_TOUCH) == HIGH ? 1 : 0);
   s += " best_flappy=" + String(prefs.getUInt("bestF", 0));
   s += " best_dino=" + String(prefs.getUInt("bestD", 0));
@@ -522,6 +534,14 @@ void handleCommand(String line, bool fromBle) {
     else { pairSim = true; handleCommand(arg, true); if (!reqPair) pairSim = false; }
   } else if (cmd == "CLOUD") {
     cloudCommand(arg);
+  } else if (cmd == "NOTIFY" || cmd == "CALL") {
+    notifyCommand(cmd, arg);
+  } else if (cmd == "ASK") {
+    askCommand(arg);
+  } else if (cmd == "CLAUDE") {
+    claudeCommand(arg);
+  } else if (cmd == "BATSIM") {
+    if (fromBle) say("ERR unknown command (HELP)"); else batCommand(cmd, arg);
   } else if (cmd == "UPDATE") {
     String path = "firmware/manifest.json";
     bool apply = true;
@@ -578,7 +598,7 @@ void handleCommand(String line, bool fromBle) {
       say("OK loc " + locCity + " src=" + locSrc);
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD NETS FORGET [ssid] CLOUD [ON|OFF|NEWKEY] (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>|BYE|CONNECT|SEC <pin>|SECDONE 0-1)");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23|notify 0-1|notifyall 0-1|battery 0-1> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD NETS FORGET [ssid] NOTIFY <app>|<title>|<msg> CALL <name>|END CLAUDE <s%> <reset> <w%> <reset> ASK <id>|<tool>|<what> CLOUD [ON|OFF|NEWKEY] (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>|BYE|CONNECT|SEC <pin>|SECDONE 0-1, BATSIM <mV>)");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST eyes";   // the built-in face first, then the cloud animations
@@ -615,6 +635,12 @@ void handleCommand(String line, bool fromBle) {
       prefs.putInt("sleep", sleepAfterSec);
       lastActivity = millis();
       say("OK sleep " + String(sleepAfterSec));
+    } else if (key == "notify" || key == "notifyall" || key == "battery") {
+      bool v = val.toInt() != 0;
+      if (key == "notify") { notifyOn = v; prefs.putBool("notify", v); }
+      else if (key == "notifyall") { notifyAll = v; prefs.putBool("notifyall", v); }
+      else { prefs.putBool("battery", v); batInit(); if (!v) batPct = -1; }
+      say("OK " + key + " " + String(v ? 1 : 0));
     } else if (key == "night" || key == "nightfrom" || key == "nightto") {
       int v = val.toInt();
       if (key == "night") { nightOn = v != 0; prefs.putBool("night", nightOn); v = nightOn ? 1 : 0; }
@@ -667,6 +693,8 @@ void secTick();
 
 void service() {
   wifiKeepAlive();
+  ancsTick();
+  batTick();
   cloudTick();
   secTick();
   idleTick();
@@ -683,13 +711,13 @@ void service() {
       int sp = w.indexOf(' ');
       if (sp > 0) w = w.substring(0, sp);
       w.toUpperCase();
-      if (w == "WIFI" || w == "FORGET" || w == "SCRIPT" || w == "BLESIM" || w == "HELLO") { say("ERR not allowed over the internet"); continue; }
+      if (w == "WIFI" || w == "FORGET" || w == "SCRIPT" || w == "BLESIM" || w == "HELLO" || w == "BATSIM") { say("ERR not allowed over the internet"); continue; }
     }
     handleCommand(line, b[0] == 'B');
   }
 }
 
-bool pendingRequest() { return reqGame || reqAnim.length() || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest || reqLoc || reqPair || secAsk || secDone; }
+bool pendingRequest() { return reqGame || reqAnim.length() || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest || reqLoc || reqPair || secAsk || secDone || askPending || (notifPending() && (!inGame || callActive)); }
 
 // ---------- touch ----------
 void touchUpdate() {
@@ -2033,12 +2061,14 @@ void runScriptTest() {
 
 void runGame(int g) {
   lastGame = g;
+  inGame = true;
   if (g >= GAME_CLOUD_BASE) runCloudGame(g - GAME_CLOUD_BASE);
   else {
     modeStr = (g == 1) ? "game:flappy" : "game:dino";
     say("EVT mode=" + modeStr);
     if (g == 1) gameFlappy(); else gameDino();
   }
+  inGame = false;
   evPress = evTap = evHold = evLong = false;
   reqExit = false;
   holdName = "";      // back to the eyes
@@ -2130,17 +2160,18 @@ void showInfo() {
 }
 
 void runMenu() {
-  static const char *const labels[] = {"Eyes", "Clock & Weather", "Games", "Info"};
-  static const int icons[] = {IC_EYES, IC_CLOCK, IC_GAMES, IC_INFO};
+  static const char *const labels[] = {"Eyes", "Clock & Weather", "Games", "Info", "Claude"};
+  static const int icons[] = {IC_EYES, IC_CLOCK, IC_GAMES, IC_INFO, IC_CLAUDE};
   modeStr = "menu";
   say("EVT mode=menu");
-  int sel = runCarousel("MENU", labels, icons, nullptr, 4);
+  int sel = runCarousel("MENU", labels, icons, nullptr, 5);
   modeStr = "anim";   // timed out / a command took over: keep whatever was showing
   switch (sel) {
     case 0: holdName = ""; widgetMode = 0; break;
     case 1: widgetMode = 1; break;          // a tap switches clock <-> weather
     case 2: runGamesMenu(); break;
     case 3: showInfo(); break;
+    case 4: runClaude(); break;
   }
 }
 
@@ -2195,6 +2226,7 @@ void secFinish(int r) {
     bleSecure = true;
     bleAuthed = true;
     say(String("EVT secure=1 bonds=") + NimBLEDevice::getNumBonds());
+    if (!secSim) { ancsHandle = secDoneHandle; ancsWant = true; }
     if (secFresh) say("EVT pair=ok phones=" + String(pairedCount()));
     if (helloLater.length()) { removePhone(helloLater); helloLater = ""; say("OK auth"); }
   } else {
@@ -2269,6 +2301,7 @@ class ServerCb : public NimBLEServerCallbacks {
     bleSecure = false;
     secPending = false;
     bleConnSeq++;
+    ancsLost();
     NimBLEDevice::startAdvertising();
   }
   void onConfirmPassKey(NimBLEConnInfo &info, uint32_t pin) override {   // BLE task: the main loop shows the number
@@ -2279,6 +2312,7 @@ class ServerCb : public NimBLEServerCallbacks {
     markActivity();
   }
   void onAuthenticationComplete(NimBLEConnInfo &info) override {
+    secDoneHandle = info.getConnHandle();
     secDone = (info.isEncrypted() && info.isAuthenticated()) ? 1 : -1;
   }
 };
@@ -2317,6 +2351,9 @@ void startBLE() {
   advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
   advData.addServiceUUID(BLE_SVC_UUID);
   scanData.setName(bleName.c_str());
+  // "service solicitation" for ANCS (Apple notifications), 128-bit, little-endian: lets an iPhone share notifications
+  static const uint8_t ancsSol[] = {17, 0x15, 0xD0, 0x00, 0x2D, 0x12, 0x1E, 0x4B, 0x0F, 0xA4, 0x99, 0x4E, 0xCE, 0xB5, 0x31, 0xF4, 0x05, 0x79};
+  scanData.addData(ancsSol, sizeof ancsSol);
   adv->setAdvertisementData(advData);
   adv->setScanResponseData(scanData);
   adv->start();
@@ -2336,6 +2373,8 @@ bool handleRequests() {
   if (secAsk) { secAsk = false; runSecPairScreen(); setupDrawn = false; return true; }
   if (secDone) { int r = secDone; secDone = 0; secFinish(r); return true; }
   if (reqPair) { reqPair = false; runPairScreen(); setupDrawn = false; return true; }
+  if (askPending) { runAsk(); setupDrawn = false; return true; }
+  if (notifPending()) { runNotify(); setupDrawn = false; return true; }
   if (reqMenu) {
     reqMenu = false;
     runMenu();
@@ -2402,6 +2441,7 @@ void runEyes(uint32_t maxMs) {
       waitService(1000);
       break;
     }
+    batOverlay(114, 0);                                  // battery icon when low / charging
     display.display();
     if (maxMs && millis() - start >= maxMs) break;
     long wait = (long)frameMs - (long)(millis() - t0);
@@ -2439,6 +2479,8 @@ void setup() {
   locSrc = prefs.getString("locsrc", prefs.isKey("city") ? "manual" : "default");
   tzOffset = prefs.getInt("tz", tzOffset);
   netsMigrate();
+  notifyInit();
+  batInit();
   loadCachedLists();
   cloudInit();
   startBLE();

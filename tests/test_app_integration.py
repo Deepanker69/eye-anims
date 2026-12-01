@@ -58,6 +58,13 @@ DRIVER = r"""
     ok('over Bluetooth the app also saves the internet link code', await waitFor(() => localStorage.getItem('eyebotLink') === M.linkCode), localStorage.getItem('eyebotLink'));
     ok('"Connect over internet" button appears', await waitFor(() => !$('btnCloud').hidden));
     ok('paired phones shown', await waitFor(() => $('sPhones').textContent === '1'), $('sPhones').textContent);
+    ok('Claude usage shown', await waitFor(() => $('sClaude').textContent === 'session 42% · week 13%'), $('sClaude').textContent);
+    ok('battery: not connected', $('sBat').textContent === 'not connected', $('sBat').textContent);
+    $('batteryOn').checked = true; $('batteryOn').onchange();
+    ok('battery switch sends SET battery 1 and the level shows', await waitFor(() => M.commands.includes('SET battery 1') && $('sBat').textContent === '76%'), $('sBat').textContent);
+    ok('notifications switch reflects the robot', $('notifyOn').checked === true);
+    $('notifyAll').checked = true; $('notifyAll').onchange();
+    ok('"every app" sends SET notifyall 1', await waitFor(() => M.commands.includes('SET notifyall 1')));
     ok('saved networks listed, the connected one marked', await waitFor(() => /Mock Net\s+· connected/.test($('netList').textContent)), $('netList').textContent);
     $('ssid').value = 'Phone Hotspot'; $('pass').value = 'secret123'; $('btnWifi').click();
     ok('adding a hotspot keeps the home network (2 saved, newest first)', await waitFor(() => $('netList').querySelectorAll('.frow').length === 2 && /^📶 Phone Hotspot/.test($('netList').textContent)), $('netList').textContent);

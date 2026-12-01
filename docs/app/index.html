@@ -189,6 +189,8 @@
       <span>Signal</span><span id="sRssi">-</span>
       <span>Now</span><span id="sMode">-</span>
       <span>Paired phones</span><span id="sPhones">-</span>
+      <span>Battery</span><span id="sBat">-</span>
+      <span>Claude usage</span><span id="sClaude">-</span>
       <span>City</span><span id="sCity">-</span>
       <span>Touch sensor</span><span id="sTouch">-</span>
       <span>Uptime</span><span id="sUp">-</span>
@@ -262,6 +264,16 @@
       <div><label for="nightTo">Until</label><select id="nightTo" disabled></select></div>
     </div>
     <div class="sub" id="nightNow" style="margin-top:6px"></div>
+    <label class="row" style="margin-top:14px;color:var(--text);font-size:1rem;gap:10px">
+      <input id="notifyOn" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 🔔 Show phone notifications and calls
+    </label>
+    <label class="row" style="margin-top:6px;color:var(--text);font-size:1rem;gap:10px">
+      <input id="notifyAll" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> …from every app (off = calls + WhatsApp, Instagram, Messages and other chat apps)
+    </label>
+    <div class="sub" style="margin-top:4px">iPhone: pair once in <b>Settings → Bluetooth</b> (EyeBot), allow <b>Share System Notifications</b>, and turn on notification previews for the apps. On the robot: tap = decline a call, hold = answer. At night only calls are shown.</div>
+    <label class="row" style="margin-top:12px;color:var(--text);font-size:1rem;gap:10px">
+      <input id="batteryOn" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 🔋 A battery is connected (measured on GPIO3)
+    </label>
     <div class="row" style="margin-top:14px">
       <button id="btnUnpair" class="danger" disabled>📵 Forget all paired phones</button>
     </div>
@@ -395,14 +407,14 @@
     $('btnDisconnect').disabled = !on;
     if (on) $('welcome').style.display = 'none';
     $('lockChip').classList.remove('on');
-    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     document.querySelectorAll('.cloudgame').forEach(b => { b.disabled = !on; });
     if (on && cloudConn) for (const id of ['btnWifi', 'btnForget', 'btnUnpair']) $(id).disabled = true;   // not over the internet
     if (!on) {
       $('fwline').textContent = 'Not connected';
       pairUi('');
-      for (const id of ['sCity','sPhones','sWifi','sSsid','sIp','sRssi','sMode','sTouch','sUp','sBestF','sBestD']) $(id).textContent = '-';
+      for (const id of ['sCity','sPhones','sBat','sClaude','sWifi','sSsid','sIp','sRssi','sMode','sTouch','sUp','sBestF','sBestD']) $(id).textContent = '-';
       clearInterval(poll); poll = null; wxAsked = false; gamesSeen = null; netsSeen = null;
       $('netList').innerHTML = '<span class="sub">Connect to see them.</span>';
     }
@@ -587,6 +599,9 @@
     current = d.mode || '';
     $('sMode').textContent = current.replace(':', ' · ') || '-';
     $('sPhones').textContent = d.phones !== undefined ? d.phones : '-';
+    $('sBat').textContent = d.battery !== '1' ? 'not connected' : (+d.bat < 0 ? 'no reading' : d.bat + '%' + (d.chg === '1' ? ' ⚡ charging' : ''));
+    const cl = (d.claude || '-').split(',');
+    $('sClaude').textContent = cl.length < 3 ? '-' : 'session ' + cl[0] + '% · week ' + cl[1] + '%';
     $('sCity').textContent = d.city || '-';
     const srcName = { gps: 'from GPS', manual: 'picked by you', ip: 'auto', default: 'not set yet' }[d.locsrc];
     $('cityNow').textContent = d.city ? '(now: ' + d.city + (srcName ? ' · ' + srcName : '') + ')' : '';
@@ -601,6 +616,8 @@
         if (![...sel.options].some(o => o.value === d.sleep)) { const o = document.createElement('option'); o.value = d.sleep; o.textContent = d.sleep + ' seconds'; sel.appendChild(o); }
         if (document.activeElement !== sel) sel.value = d.sleep;
       }
+      if (d.notify !== undefined) { $('notifyOn').checked = d.notify === '1'; $('notifyAll').checked = d.notifyall === '1'; }
+      if (d.battery !== undefined) $('batteryOn').checked = d.battery === '1';
       if (d.night !== undefined) {
         $('night').checked = d.night === '1';
         if (document.activeElement !== $('nightFrom')) $('nightFrom').value = d.nightfrom;
@@ -723,6 +740,9 @@
     for (const id of ['nightFrom', 'nightTo'])
       for (let h = 0; h < 24; h++) { const o = document.createElement('option'); o.value = h; o.textContent = (h % 12 || 12) + (h < 12 ? ' am' : ' pm'); $(id).appendChild(o); }
     $('night').onchange = () => send('SET night ' + ($('night').checked ? 1 : 0));
+    $('notifyOn').onchange = () => send('SET notify ' + ($('notifyOn').checked ? 1 : 0));
+    $('notifyAll').onchange = () => send('SET notifyall ' + ($('notifyAll').checked ? 1 : 0));
+    $('batteryOn').onchange = () => send('SET battery ' + ($('batteryOn').checked ? 1 : 0));
     $('nightFrom').onchange = () => send('SET nightfrom ' + $('nightFrom').value);
     $('nightTo').onchange = () => send('SET nightto ' + $('nightTo').value);
     $('btnUnpair').onclick = () => { if (confirm('Forget every paired phone? Each phone must be allowed again with a touch on the robot.')) send('UNPAIR'); };

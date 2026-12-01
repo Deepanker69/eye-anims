@@ -142,6 +142,16 @@ void icon(int id, int cx, int cy) {
       display.fillCircle(cx + 8, cy + 8, 2, B_);
       break;
     }
+    case IC_CLAUDE: {
+      int r = 11 + (((t / 400) % 2) ? 1 : 0);
+      for (int k = 0; k < 4; k++) {                       // 4-point sparkle
+        float a = k * PI / 2 + (t / 50 % 360) * PI / 720;
+        display.fillTriangle(cx + cosf(a) * r, cy + sinf(a) * r, cx + cosf(a + 0.5f) * 3, cy + sinf(a + 0.5f) * 3, cx + cosf(a - 0.5f) * 3, cy + sinf(a - 0.5f) * 3, W_);
+      }
+      display.fillCircle(cx, cy, 3, W_);
+      display.fillCircle(cx + 13, cy - 9, 2, W_);
+      break;
+    }
     case IC_BACK: {
       int nudge = ((t / 300) % 2) ? -2 : 0;
       display.fillTriangle(cx - 13 + nudge, cy, cx - 3 + nudge, cy - 9, cx - 3 + nudge, cy + 9, W_);
@@ -387,5 +397,124 @@ void pairScreen(uint32_t elapsed, uint32_t total, uint32_t pin) {
   int w = (int)((SCREEN_W - 8) * (total - min(elapsed, total)) / total);
   display.drawRoundRect(3, 57, SCREEN_W - 6, 7, 3, W_);
   if (w > 0) display.fillRoundRect(4, 58, w, 5, 2, W_);
+  display.display();
+}
+
+// ---------- notifications, calls, Claude usage, battery ----------
+
+// word-wrapped text, 21 characters per line at size 1; returns the number of lines drawn
+int wrapText(const char *s, int x, int y, int maxLines) {
+  int lines = 0, len = strlen(s), i = 0;
+  display.setTextSize(1);
+  display.setTextColor(W_);
+  while (i < len && lines < maxLines) {
+    int n = len - i > 21 ? 21 : len - i;
+    if (i + n < len) {                                       // break at the last space if there is one
+      int sp = n;
+      while (sp > 8 && s[i + sp] != ' ') sp--;
+      if (sp > 8) n = sp;
+    }
+    char b[22];
+    memcpy(b, s + i, n); b[n] = 0;
+    if (lines == maxLines - 1 && i + n < len && n > 2) { b[n - 2] = '.'; b[n - 1] = '.'; }
+    display.setCursor(x, y + lines * 10);
+    display.print(b);
+    lines++;
+    i += n;
+    while (i < len && s[i] == ' ') i++;
+  }
+  return lines;
+}
+
+void notifScreen(const char *app, const char *title, const char *msg, uint32_t since) {
+  display.clearDisplay();
+  int slide = since < 200 ? (200 - since) / 12 : 0;          // banner drops in
+  display.fillRoundRect(0, -slide, SCREEN_W, 12, 3, W_);
+  display.setTextSize(1);
+  display.setTextColor(B_);
+  display.setCursor(14, 2 - slide); display.print(app);
+  display.fillCircle(6, 5 - slide, 3, B_);                   // little "new" dot
+  struct tm tmv;
+  if (timeOk() && getLocalTime(&tmv, 0)) {
+    char b[6]; snprintf(b, sizeof b, "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+    display.setCursor(SCREEN_W - 32, 2 - slide); display.print(b);
+  }
+  display.setTextColor(W_);
+  int y = 16;
+  if (title[0]) { display.setCursor(0, y); display.print(title); display.drawFastHLine(0, y + 9, min((int)strlen(title) * 6, 127), W_); y += 13; }
+  wrapText(msg, 0, y, title[0] ? 3 : 4);
+  display.display();
+}
+
+void callScreen(const char *app, const char *name, uint32_t since) {
+  display.clearDisplay();
+  int wob = ((since / 90) % 4) - 1;                          // the handset shakes while it rings
+  if (wob > 1) wob = 0;
+  int cx = 64 + wob * 2, cy = 13;
+  display.fillRoundRect(cx - 12, cy - 6, 8, 12, 3, W_);      // handset: two ends + a bar
+  display.fillRoundRect(cx + 4, cy - 6, 8, 12, 3, W_);
+  display.fillRect(cx - 8, cy - 6, 16, 4, W_);
+  if ((since / 300) % 2) { display.drawCircleHelper(cx, cy, 16, 0x1 | 0x2, W_); display.drawCircleHelper(cx, cy, 20, 0x1 | 0x2, W_); }
+  const char *nm = name[0] ? name : "Unknown";
+  textCentered(nm, 26, strlen(nm) <= 10 ? 2 : 1, W_);
+  textCentered((String(app) + " call").c_str(), 44, 1, W_);
+  textCentered("tap=no  hold=answer", 55, 1, W_);
+  display.display();
+}
+
+void claudeScreen(int h5, const char *h5reset, int d7, const char *d7reset, bool have, uint32_t age) {
+  display.clearDisplay();
+  headerBar("CLAUDE", -1, 0);
+  display.setTextSize(1);
+  display.setTextColor(W_);
+  if (!have) {
+    textCentered("no data yet", 22, 1, W_);
+    textCentered("use Claude Code on", 36, 1, W_);
+    textCentered("your PC to fill it", 46, 1, W_);
+    display.display();
+    return;
+  }
+  const char *lab[2] = {"Session", "Week"};
+  int val[2] = {h5, d7};
+  const char *rs[2] = {h5reset, d7reset};
+  for (int i = 0; i < 2; i++) {
+    int y = 13 + i * 25;
+    display.setCursor(0, y); display.print(lab[i]);
+    char b[8];
+    snprintf(b, sizeof b, val[i] < 0 ? "-" : "%d%%", val[i]);
+    display.setCursor(SCREEN_W - 6 * strlen(b), y); display.print(b);
+    display.drawRoundRect(0, y + 9, SCREEN_W, 7, 3, W_);
+    if (val[i] > 0) display.fillRoundRect(1, y + 10, (SCREEN_W - 2) * min(val[i], 100) / 100, 5, 2, W_);
+    if (rs[i][0]) { display.setCursor(0, y + 17); display.print("resets "); display.print(rs[i]); }
+  }
+  if (age > 600) { display.fillRect(0, 0, 128, 11, W_); display.setTextColor(B_); display.setCursor(4, 2); display.print((String("CLAUDE  ") + (age / 60) + " min old").c_str()); display.setTextColor(W_); }
+  display.display();
+}
+
+void batteryIcon(int x, int y, int pct, bool chg) {   // 12 x 6
+  display.fillRect(x - 1, y, 15, 8, B_);
+  display.drawRect(x, y + 1, 11, 6, W_);
+  display.fillRect(x + 11, y + 3, 2, 2, W_);
+  int w = 9 * constrain(pct, 0, 100) / 100;
+  if (w > 0) display.fillRect(x + 1, y + 2, w, 4, W_);
+  if (chg) { display.drawLine(x + 6, y + 1, x + 4, y + 4, B_); display.drawLine(x + 4, y + 4, x + 7, y + 4, B_); display.drawLine(x + 7, y + 4, x + 5, y + 7, B_); }
+}
+
+// Claude Code wants permission: tool + what, hold = allow (bar fills), tap = deny.
+void askScreen(const char *tool, const char *what, uint32_t since, uint32_t press) {
+  display.clearDisplay();
+  display.fillRoundRect(0, 0, SCREEN_W, 12, 3, W_);
+  display.setTextSize(1);
+  display.setTextColor(B_);
+  display.setCursor(4, 2); display.print("Claude asks");
+  display.setCursor(SCREEN_W - 6 * strlen(tool) - 4, 2); display.print(tool);
+  display.setTextColor(W_);
+  wrapText(what, 0, 15, 3);
+  if (press > 0) {
+    int w = (SCREEN_W - 8) * min((int)press, 100) / 100;
+    display.drawRoundRect(3, 55, SCREEN_W - 6, 8, 3, W_);
+    display.fillRoundRect(4, 56, w, 6, 2, W_);
+  } else if ((since / 1200) % 2 == 0) textCentered("hold = ALLOW", 56, 1, W_);
+  else textCentered("tap = deny", 56, 1, W_);
   display.display();
 }
