@@ -65,6 +65,18 @@ DRIVER = r"""
     ok('notifications switch reflects the robot', $('notifyOn').checked === true);
     $('notifyAll').checked = true; $('notifyAll').onchange();
     ok('"every app" sends SET notifyall 1', await waitFor(() => M.commands.includes('SET notifyall 1')));
+    ok('power card: Balanced selected, estimate shown', await waitFor(() => document.querySelector('#powModes button[data-m="1"]').classList.contains('primary') && /hours on a 480 mAh/.test($('powEst').textContent)), $('powEst').textContent);
+    document.querySelector('#powModes button[data-m="2"]').click();
+    ok('Saver button sends SET pmode 2 and becomes selected', await waitFor(() => M.commands.includes('SET pmode 2') && document.querySelector('#powModes button[data-m="2"]').classList.contains('primary')));
+    const est = parseFloat($('powEst').textContent.replace('≈ ', ''));
+    ok('Saver estimate is longer than Full would be', est > 8, $('powEst').textContent);
+    window.confirm = () => false;
+    $('wifiOn').checked = false; $('wifiOn').onchange();
+    ok('switching Wi-Fi off asks first (cancel keeps it on)', $('wifiOn').checked === true && !M.commands.includes('SET wifi 0'));
+    window.confirm = () => true;
+    $('wifiOn').checked = false; $('wifiOn').onchange();
+    ok('confirmed: SET wifi 0 sent', await waitFor(() => M.commands.includes('SET wifi 0')));
+    $('wifiOn').checked = true; $('wifiOn').onchange();
     ok('saved networks listed, the connected one marked', await waitFor(() => /Mock Net\s+· connected/.test($('netList').textContent)), $('netList').textContent);
     $('ssid').value = 'Phone Hotspot'; $('pass').value = 'secret123'; $('btnWifi').click();
     ok('adding a hotspot keeps the home network (2 saved, newest first)', await waitFor(() => $('netList').querySelectorAll('.frow').length === 2 && /^📶 Phone Hotspot/.test($('netList').textContent)), $('netList').textContent);

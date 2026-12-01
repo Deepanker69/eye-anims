@@ -12,4 +12,7 @@
 #define IC_DINO 5
 #define IC_CLOUDGAME 6
 #define IC_BACK 7
-#define IC_CLAUDE 8         // Claude usage: a little sparkle
+#define IC_CLAUDE 8
+#define IC_POWER 9          // battery with a bolt
+#define IC_WIFI 10
+#define IC_BT 11         // Claude usage: a little sparkle

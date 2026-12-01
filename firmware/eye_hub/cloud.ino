@@ -173,6 +173,8 @@ void cloudSay(const String &s) {
   free(out);
 }
 
+void cloudHalt() { cloudStop(); }   // Wi-Fi switched off (power.ino)
+
 int cloudState() { return !cloudEnabled ? 0 : (cloudUp ? 2 : 1); }   // 0 off, 1 connecting, 2 online
 
 // CLOUD | CLOUD ON | CLOUD OFF | CLOUD NEWKEY

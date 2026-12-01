@@ -152,6 +152,26 @@ void icon(int id, int cx, int cy) {
       display.fillCircle(cx + 13, cy - 9, 2, W_);
       break;
     }
+    case IC_POWER: {
+      display.drawRoundRect(cx - 14, cy - 8, 26, 16, 3, W_);
+      display.fillRect(cx + 12, cy - 3, 3, 6, W_);
+      int fill = 4 + (int)((t / 300) % 4) * 5;                 // charging animation
+      display.fillRect(cx - 12, cy - 6, fill, 12, W_);
+      display.fillTriangle(cx - 1, cy - 7, cx - 6, cy + 1, cx, cy + 1, B_);
+      display.fillTriangle(cx + 1, cy - 1, cx - 2, cy + 7, cx + 5, cy - 1, B_);
+      break;
+    }
+    case IC_WIFI:
+      wifiGlyph(cx, cy + 8, 1 + (int)((t / 350) % 3), W_);
+      display.drawCircleHelper(cx, cy + 8, 13, 0x1 | 0x2, W_);
+      break;
+    case IC_BT:                                               // Bluetooth rune
+      display.drawLine(cx - 6, cy - 6, cx + 6, cy + 6, W_);
+      display.drawLine(cx - 6, cy + 6, cx + 6, cy - 6, W_);
+      display.drawLine(cx, cy - 12, cx, cy + 12, W_);
+      display.drawLine(cx, cy - 12, cx + 6, cy - 6, W_);
+      display.drawLine(cx, cy + 12, cx + 6, cy + 6, W_);
+      break;
     case IC_BACK: {
       int nudge = ((t / 300) % 2) ? -2 : 0;
       display.fillTriangle(cx - 13 + nudge, cy, cx - 3 + nudge, cy - 9, cx - 3 + nudge, cy + 9, W_);

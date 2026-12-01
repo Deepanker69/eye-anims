@@ -29,7 +29,9 @@
 #include "config.h"
 #include "escript.h"
 #include "face_eyes.h"   // the default eyes (EyeScript, built from faces/eyes.es by tools/build_games.py)
-#include "qr_app.h"      // QR code that opens the web app (tools/make_qr.py)
+#include "qr_app.h"
+#include "face_cute.h"      // more built-in faces (faces/*.es), each ~1 KB of bytecode, all work offline
+#include "face_visor.h"      // QR code that opens the web app (tools/make_qr.py)
 #include "ui.h"
 
 #define SCREEN_W 128
@@ -128,6 +130,16 @@ volatile uint32_t lastActivity = 0;
 uint32_t wakeAt = 0;
 void markActivity();
 
+// Built-in faces, picked in the menu (Eyes) or with FACE <id>; saved in NVS "face".
+struct FaceDef { const char *id, *label; const uint8_t *code; size_t len; };
+static const FaceDef FACES[] = {
+  {"eyes", "Classic", FACE_EYES, sizeof FACE_EYES},
+  {"cute", "Cute", FACE_CUTE, sizeof FACE_CUTE},
+  {"visor", "Visor", FACE_VISOR, sizeof FACE_VISOR},
+};
+#define FACE_COUNT (int)(sizeof FACES / sizeof FACES[0])
+int faceIdx = 0;
+
 struct ByteSrc {                       // a downloaded animation in RAM
   const uint8_t *mem = nullptr;
   size_t len = 0, pos = 0;
@@ -178,6 +190,9 @@ volatile bool callActive = false, ancsWant = false;   // a call is ringing; iPho
 volatile uint16_t ancsHandle = 0;
 bool askPending = false;                             // Claude Code is waiting for allow / deny (notify.ino)
 bool batOn = false, batChg = false;
+bool wifiEnabled = true, bleEnabled = true;          // power.ino switches
+bool cmdFromCloud = false;                           // the command being handled came over the internet
+bool resting = false;                                // Saver deep rest: screen off while asleep (power.ino)
 int batMv = 0, batPct = -1;                          // -1 = no battery / battery reading off
 volatile uint32_t secStart = 0;
 bool secSim = false, secFresh = false;
@@ -300,7 +315,7 @@ bool wifiConnecting = false;   // connectWiFi() is running (it does its own scan
 // saved network in range (e.g. back to the home Wi-Fi when the phone hotspot goes away). The ESP32's own
 // auto-reconnect only retries the network it lost, so it is switched off.
 void wifiKeepAlive() {
-  if (!wifiTried || wifiConnecting || !haveCreds()) return;
+  if (!wifiEnabled || !wifiTried || wifiConnecting || !haveCreds()) return;
   if (WiFi.status() == WL_CONNECTED) {
     if (wifiScanning) { wifiScanning = false; WiFi.scanDelete(); }
     if (!wifiUp) {                               // (re)connected in the background
@@ -355,7 +370,8 @@ int netOrder(int n, int *order) {
 void applySettings() {
   display.setRotation(flipScreen ? 2 : 0);
   display.ssd1306_command(SSD1306_SETCONTRAST);
-  display.ssd1306_command((uint8_t)(nightNow ? min(brightness, NIGHT_CONTRAST) : brightness));
+  int b = powerBrightness();                         // power mode: USB / battery brightness
+  display.ssd1306_command((uint8_t)(nightNow ? min(b, NIGHT_CONTRAST) : b));
 }
 
 void loadSettings() {
@@ -481,6 +497,8 @@ void sendStatus() {
   s += " notify=" + String(notifyOn ? 1 : 0) + " notifyall=" + String(notifyAll ? 1 : 0) + " ancs=" + String(ancsReady ? 1 : 0);
   s += " battery=" + String(batOn ? 1 : 0) + " bat=" + batStatus() + " batmv=" + String(batMv) + " chg=" + String(batChg ? 1 : 0);
   s += " claude=" + claudeStatus();
+  s += powerStatus();
+  s += String(" face=") + FACES[faceIdx].id;
   s += " touch=" + String(digitalRead(PIN_TOUCH) == HIGH ? 1 : 0);
   s += " best_flappy=" + String(prefs.getUInt("bestF", 0));
   s += " best_dino=" + String(prefs.getUInt("bestD", 0));
@@ -540,6 +558,13 @@ void handleCommand(String line, bool fromBle) {
     askCommand(arg);
   } else if (cmd == "CLAUDE") {
     claudeCommand(arg);
+  } else if (cmd == "FACE") {
+    int k = -1;
+    for (int i = 0; i < FACE_COUNT; i++) if (arg.equalsIgnoreCase(FACES[i].id)) k = i;
+    if (k < 0) { String l = "ERR faces:"; for (int i = 0; i < FACE_COUNT; i++) l += String(" ") + FACES[i].id; say(l); }
+    else { faceSet(k); say(String("OK face ") + FACES[k].id); }
+  } else if (cmd == "POWERSIM") {
+    if (fromBle) say("ERR unknown command (HELP)"); else powerCommand(arg);
   } else if (cmd == "BATSIM") {
     if (fromBle) say("ERR unknown command (HELP)"); else batCommand(cmd, arg);
   } else if (cmd == "UPDATE") {
@@ -598,7 +623,7 @@ void handleCommand(String line, bool fromBle) {
       say("OK loc " + locCity + " src=" + locSrc);
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23|notify 0-1|notifyall 0-1|battery 0-1> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD NETS FORGET [ssid] NOTIFY <app>|<title>|<msg> CALL <name>|END CLAUDE <s%> <reset> <w%> <reset> ASK <id>|<tool>|<what> CLOUD [ON|OFF|NEWKEY] (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>|BYE|CONNECT|SEC <pin>|SECDONE 0-1, BATSIM <mV>)");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23|notify 0-1|notifyall 0-1|battery 0-1|pmode full|balanced|saver|brightbat 0-255|rest 0-240|wifi 0-1|ble 0-1> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD NETS FORGET [ssid] FACE <eyes|cute|visor> NOTIFY <app>|<title>|<msg> CALL <name>|END CLAUDE <s%> <reset> <w%> <reset> ASK <id>|<tool>|<what> CLOUD [ON|OFF|NEWKEY] (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>|BYE|CONNECT|SEC <pin>|SECDONE 0-1, BATSIM <mV>, POWERSIM usb|bat|real)");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST eyes";   // the built-in face first, then the cloud animations
@@ -648,7 +673,7 @@ void handleCommand(String line, bool fromBle) {
       else { nightTo = constrain(v, 0, 23); prefs.putInt("nto", nightTo); v = nightTo; }
       say("OK " + key + " " + String(v));
       nightTick(true);   // takes effect right away
-    } else say("ERR unknown setting");
+    } else if (!powerSetting(key, val, fromBle, cmdFromCloud)) say("ERR unknown setting");
   } else if (cmd == "EYES") { reqEyes = true; say("OK eyes"); }
   else if (cmd == "MENU") { reqMenu = true; say("OK menu"); }
   else if (cmd == "HOLD") { evHold = true; say("OK hold"); }
@@ -695,6 +720,7 @@ void service() {
   wifiKeepAlive();
   ancsTick();
   batTick();
+  powerTick();
   cloudTick();
   secTick();
   idleTick();
@@ -711,9 +737,11 @@ void service() {
       int sp = w.indexOf(' ');
       if (sp > 0) w = w.substring(0, sp);
       w.toUpperCase();
-      if (w == "WIFI" || w == "FORGET" || w == "SCRIPT" || w == "BLESIM" || w == "HELLO" || w == "BATSIM") { say("ERR not allowed over the internet"); continue; }
+      if (w == "WIFI" || w == "FORGET" || w == "SCRIPT" || w == "BLESIM" || w == "HELLO" || w == "BATSIM" || w == "POWERSIM") { say("ERR not allowed over the internet"); continue; }
     }
+    cmdFromCloud = b[0] == 'C';
     handleCommand(line, b[0] == 'B');
+    cmdFromCloud = false;
   }
 }
 
@@ -1488,17 +1516,23 @@ void runSleepScreen() {
   modeStr = "sleep";
   say("EVT mode=sleep");
   int st = 0, popCX = 0, popCY = 0, popR = 0;
-  uint32_t stateStart = millis();
+  uint32_t stateStart = millis(), asleepAt = millis();
   while (true) {
     uint32_t t0 = millis();
     service();
     touchUpdate();
     evPress = evTap = evHold = evLong = false;       // while asleep a touch only wakes the robot
     if (wakeReq || pendingRequest()) break;
+    if (restDue(millis() - asleepAt)) {               // Saver: deep rest, screen off (a touch / message wakes it)
+      if (!resting) { resting = true; display.ssd1306_command(SSD1306_DISPLAYOFF); say("EVT rest=1"); }
+      delay(150);
+      continue;
+    }
     slFrame(st, stateStart, popCX, popCY, popR);
     long wait = (long)SL_FRAME_MS - (long)(millis() - t0);
     if (wait > 0) delay(wait);
   }
+  if (resting) { resting = false; display.ssd1306_command(SSD1306_DISPLAYON); say("EVT rest=0"); }
   sleeping = false;
   wakeReq = false;
   wakeAt = millis();
@@ -2062,6 +2096,7 @@ void runScriptTest() {
 void runGame(int g) {
   lastGame = g;
   inGame = true;
+  powerGameStart();
   if (g >= GAME_CLOUD_BASE) runCloudGame(g - GAME_CLOUD_BASE);
   else {
     modeStr = (g == 1) ? "game:flappy" : "game:dino";
@@ -2069,6 +2104,7 @@ void runGame(int g) {
     if (g == 1) gameFlappy(); else gameDino();
   }
   inGame = false;
+  powerGameEnd();
   evPress = evTap = evHold = evLong = false;
   reqExit = false;
   holdName = "";      // back to the eyes
@@ -2160,18 +2196,19 @@ void showInfo() {
 }
 
 void runMenu() {
-  static const char *const labels[] = {"Eyes", "Clock & Weather", "Games", "Info", "Claude"};
-  static const int icons[] = {IC_EYES, IC_CLOCK, IC_GAMES, IC_INFO, IC_CLAUDE};
+  static const char *const labels[] = {"Eyes", "Clock & Weather", "Games", "Info", "Claude", "Power"};
+  static const int icons[] = {IC_EYES, IC_CLOCK, IC_GAMES, IC_INFO, IC_CLAUDE, IC_POWER};
   modeStr = "menu";
   say("EVT mode=menu");
-  int sel = runCarousel("MENU", labels, icons, nullptr, 5);
+  int sel = runCarousel("MENU", labels, icons, nullptr, 6);
   modeStr = "anim";   // timed out / a command took over: keep whatever was showing
   switch (sel) {
-    case 0: holdName = ""; widgetMode = 0; break;
+    case 0: holdName = ""; widgetMode = 0; runFaceMenu(); break;
     case 1: widgetMode = 1; break;          // a tap switches clock <-> weather
     case 2: runGamesMenu(); break;
     case 3: showInfo(); break;
     case 4: runClaude(); break;
+    case 5: runPowerMenu(); break;
   }
 }
 
@@ -2302,7 +2339,7 @@ class ServerCb : public NimBLEServerCallbacks {
     secPending = false;
     bleConnSeq++;
     ancsLost();
-    NimBLEDevice::startAdvertising();
+    if (bleEnabled) NimBLEDevice::startAdvertising();
   }
   void onConfirmPassKey(NimBLEConnInfo &info, uint32_t pin) override {   // BLE task: the main loop shows the number
     secPin = pin;
@@ -2359,7 +2396,7 @@ void startBLE() {
   scanData.addServiceUUID(BLE_SVC_UUID);
   adv->setAdvertisementData(advData);
   adv->setScanResponseData(scanData);
-  adv->start();
+  if (bleEnabled) adv->start();
 }
 
 // ---------- main ----------
@@ -2414,7 +2451,7 @@ bool handleRequests() {
 // The face keeps its state between calls, so coming back here does not make it jump.
 void runEyes(uint32_t maxMs) {
   if (!faceReady) {
-    uint8_t rc = esLoad(faceVm, FACE_EYES, sizeof FACE_EYES);
+    uint8_t rc = esLoad(faceVm, FACES[faceIdx].code, FACES[faceIdx].len);
     if (rc != ES_OK) { say("ERR face " + String(esErrName(rc))); sadScreen("Face error", esErrName(rc)); waitService(3000); return; }
     faceReady = true;
     faceVm.rng = esp_random() | 1;
@@ -2427,7 +2464,7 @@ void runEyes(uint32_t maxMs) {
     if (esStart(faceVm) == ES_ERROR) { say("ERR face " + String(esErrName(faceVm.err))); waitService(3000); return; }
     faceStarted = true;
   }
-  uint32_t start = millis(), frameMs = 1000 / faceVm.fps;
+  uint32_t start = millis(), frameMs = max((uint32_t)(1000 / faceVm.fps), powerFrameMs());
   while (true) {
     uint32_t t0 = millis();
     service();
@@ -2450,6 +2487,27 @@ void runEyes(uint32_t maxMs) {
     long wait = (long)frameMs - (long)(millis() - t0);
     if (wait > 0) delay(wait);
   }
+}
+
+void faceSet(int k) {
+  if (k == faceIdx && faceReady) return;
+  if (faceReady) esFree(faceVm);
+  faceReady = false;
+  faceStarted = false;
+  faceIdx = k;
+  prefs.putString("face", FACES[k].id);
+  reqEyes = true;
+}
+
+void runFaceMenu() {   // Eyes: pick a face style (or keep the current one when it times out)
+  const char *labels[FACE_COUNT];
+  int icons[FACE_COUNT];
+  for (int i = 0; i < FACE_COUNT; i++) { labels[i] = FACES[i].label; icons[i] = IC_EYES; }
+  modeStr = "menu:eyes";
+  say("EVT mode=menu:eyes");
+  int pick = runCarousel("EYES", labels, icons, nullptr, FACE_COUNT);
+  modeStr = "anim";
+  if (pick >= 0) { faceSet(pick); say(String("EVT face=") + FACES[pick].id); }
 }
 
 void setup() {
@@ -2484,9 +2542,13 @@ void setup() {
   netsMigrate();
   notifyInit();
   batInit();
+  powerInit();
+  faceIdx = 0;
+  for (int i = 0; i < FACE_COUNT; i++) if (prefs.getString("face", "eyes") == FACES[i].id) faceIdx = i;
   loadCachedLists();
   cloudInit();
   startBLE();
+  powerApply();
   Serial.println("EyeBot " FW_VERSION " ready, BLE name " + bleName);
   bootAnimation(FW_VERSION);
 }
@@ -2504,6 +2566,10 @@ void loop() {
 
   if (widgetMode) {
     runWidget();
+    return;
+  }
+  if (!wifiEnabled) {                       // Wi-Fi switched off (Power): offline, eyes + built-in games
+    runEyes(5000);
     return;
   }
   if (WiFi.status() != WL_CONNECTED) {

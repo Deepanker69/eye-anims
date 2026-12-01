@@ -1,0 +1,168 @@
+// ---------- power modes: Full / Balanced / Saver ----------
+// On USB the robot always runs Full. On battery it uses the chosen mode (default Balanced):
+//   Full      160 MHz, Wi-Fi light power save, fast Bluetooth advertising, USB brightness
+//   Balanced  80 MHz while idle (160 in games), Wi-Fi power save, slow advertising (~1 s), battery brightness
+//   Saver     Balanced + deeper Wi-Fi power save, dimmer, and "deep rest" (screen off) after `rest` min asleep
+// Nothing visible changes: the eyes need far less than 80 MHz, and commands arrive ~0.1-0.3 s later at most.
+// Wi-Fi and Bluetooth can also be switched off (SET wifi / ble), but never both from a phone (no lock-out):
+// the robot's own Power screen can always switch them back on.
+// USB detection needs the battery feature (battery.ino): TP4056 CHRG -> GPIO1, STDBY -> GPIO0 (either low = USB).
+// (Arduino appends this tab after eye_hub.ino: eye_hub.ino only calls the functions here.)
+
+#define USB_STDBY_PIN 0
+int pmode = 1;                       // chosen mode on battery: 0 Full, 1 Balanced, 2 Saver
+int brightBat = 180;                 // brightness on battery (Balanced; Saver uses 2/3 of it)
+int restMin = 10;                    // Saver: deep rest after this many minutes asleep (0 = never)
+int powerSim = 0;                    // serial test hook POWERSIM: 0 real, 1 USB, 2 battery
+int appliedMode = -1;
+
+
+void powerInit() {
+  pmode = constrain(prefs.getInt("pmode", 1), 0, 2);
+  brightBat = constrain(prefs.getInt("brightbat", 180), 0, 255);
+  restMin = constrain(prefs.getInt("rest", 10), 0, 240);
+  wifiEnabled = prefs.getBool("wifion", true);
+  bleEnabled = prefs.getBool("bleon", true);
+  if (!wifiEnabled && !bleEnabled) bleEnabled = true;          // never boot unreachable
+  pinMode(USB_STDBY_PIN, INPUT_PULLUP);
+}
+
+bool onUsb() {
+  if (powerSim) return powerSim == 1;
+  if (!batOn) return true;                                     // no battery: it runs from USB
+  return digitalRead(BAT_CHG_PIN) == LOW || digitalRead(USB_STDBY_PIN) == LOW;
+}
+
+int powerMode() { return onUsb() ? 0 : pmode; }                // the mode in effect right now
+
+int powerBrightness() {
+  int m = powerMode();
+  if (m == 0) return brightness;
+  int b = min(brightness, brightBat);
+  return m == 2 ? b * 2 / 3 : b;
+}
+
+uint32_t powerFrameMs() { return powerMode() ? 40 : 0; }       // eyes at most 25 fps on battery
+
+static void powerAdvInterval(int m) {
+  NimBLEAdvertising *a = NimBLEDevice::getAdvertising();
+  if (!a) return;
+  a->setMinInterval(m ? 800 : 160);                            // x 0.625 ms: ~0.5-1 s on battery, ~0.1-0.2 s on USB
+  a->setMaxInterval(m ? 1600 : 320);
+  if (bleEnabled && a->isAdvertising()) { a->stop(); a->start(); }
+}
+
+// Applies the mode in effect (call after settings change, a USB/battery change and after games).
+void powerApply() {
+  int m = powerMode();
+  if (!inGame) setCpuFrequencyMhz(m == 0 ? 160 : 80);
+  if (wifiEnabled && WiFi.getMode() != WIFI_OFF) WiFi.setSleep(m == 2 ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
+  if (m != appliedMode) powerAdvInterval(m);
+  applySettings();
+  if (m != appliedMode) say("EVT power=" + String(onUsb() ? "usb" : "battery") + " mode=" + String(m) + " mhz=" + String(getCpuFrequencyMhz()));
+  appliedMode = m;
+}
+
+void powerGameStart() { setCpuFrequencyMhz(160); }              // games always get full speed
+void powerGameEnd() { appliedMode = -2; powerApply(); }
+
+void powerTick() {                                              // from service(): USB plugged in / pulled out?
+  static uint32_t last = 0;
+  if (last && millis() - last < 2000) return;
+  last = millis() ? millis() : 1;
+  if (powerMode() != appliedMode && !inGame) powerApply();
+}
+
+void wifiSet(bool on) {
+  wifiEnabled = on;
+  prefs.putBool("wifion", on);
+  if (!on) {
+    cloudHalt();
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    wifiUp = false; wifiScanning = false;
+  } else {
+    wifiTried = false; listsFresh = false; lastIndexTry = 0;   // the main loop connects again
+  }
+  reqWifi = true;                                              // wakes the main loop (the eyes run until a request)
+  say(String("EVT wifi=") + (on ? "enabled" : "disabled"));
+}
+
+void bleSet(bool on) {
+  bleEnabled = on;
+  prefs.putBool("bleon", on);
+  NimBLEAdvertising *a = NimBLEDevice::getAdvertising();
+  if (!on) {
+    if (a) a->stop();
+    if (bleSrv) for (uint16_t h : bleSrv->getPeerDevices()) bleSrv->disconnect(h);
+  } else if (a) {
+    powerAdvInterval(powerMode());
+    a->start();
+  }
+  say(String("EVT ble=") + (on ? "enabled" : "disabled"));
+}
+
+// SET pmode/brightbat/rest/wifi/ble. remote = the command came over Bluetooth or the internet.
+bool powerSetting(const String &key, const String &val, bool fromBle, bool fromCloud) {
+  int v = val.toInt();
+  if (key == "pmode") {
+    String w = val; w.toLowerCase();
+    pmode = w == "full" ? 0 : (w == "balanced" ? 1 : (w == "saver" ? 2 : constrain(v, 0, 2)));
+    prefs.putInt("pmode", pmode);
+    say("OK pmode " + String(pmode));
+  } else if (key == "brightbat") {
+    brightBat = constrain(v, 0, 255); prefs.putInt("brightbat", brightBat);
+    say("OK brightbat " + String(brightBat));
+  } else if (key == "rest") {
+    restMin = constrain(v, 0, 240); prefs.putInt("rest", restMin);
+    say("OK rest " + String(restMin));
+  } else if (key == "wifi") {
+    bool on = v != 0;
+    if (!on && fromCloud) { say("ERR Wi-Fi cannot be switched off over the internet (that link needs it)"); return true; }
+    if (!on && !bleEnabled && (fromBle || fromCloud)) { say("ERR Bluetooth is off: switching Wi-Fi off too would lock you out (use the robot's Power screen)"); return true; }
+    if (on != wifiEnabled) wifiSet(on);
+    say("OK wifi " + String(on ? 1 : 0));
+  } else if (key == "ble") {
+    bool on = v != 0;
+    if (!on && !wifiEnabled && (fromBle || fromCloud)) { say("ERR Wi-Fi is off: switching Bluetooth off too would lock you out (use the robot's Power screen)"); return true; }
+    say("OK ble " + String(on ? 1 : 0));                         // reply first: switching off drops this link
+    if (on != bleEnabled) bleSet(on);
+    return true;
+  } else return false;
+  powerApply();
+  return true;
+}
+
+void powerCommand(const String &arg) {   // POWERSIM usb|bat|real (serial-only test hook)
+  String a = arg; a.toLowerCase();
+  powerSim = a == "usb" ? 1 : (a == "bat" ? 2 : 0);
+  powerApply();
+  say("OK powersim " + a);
+}
+
+String powerStatus() {
+  return " pmode=" + String(pmode) + " power=" + (onUsb() ? "usb" : "battery") + " emode=" + String(powerMode()) +
+         " mhz=" + String(getCpuFrequencyMhz()) + " wifion=" + String(wifiEnabled ? 1 : 0) + " bleon=" + String(bleEnabled ? 1 : 0) +
+         " brightbat=" + String(brightBat) + " rest=" + String(restMin) + " resting=" + String(resting ? 1 : 0);
+}
+
+// Saver only: has the robot been asleep long enough to switch the screen off?
+bool restDue(uint32_t asleepMs) { return powerMode() == 2 && restMin > 0 && asleepMs > (uint32_t)restMin * 60000UL; }
+
+// The robot's own Power screen (menu): modes + Wi-Fi / Bluetooth switches. Works even with both radios off.
+void runPowerMenu() {
+  const char *labels[6];
+  int icons[6] = {IC_POWER, IC_POWER, IC_POWER, IC_WIFI, IC_BT, IC_BACK};
+  static const char *const modes[3] = {"Full", "Balanced", "Saver"};
+  for (int i = 0; i < 3; i++) labels[i] = modes[i];
+  labels[3] = wifiEnabled ? "WiFi: ON" : "WiFi: OFF";
+  labels[4] = bleEnabled ? "Bluetooth: ON" : "Bluetooth: OFF";
+  labels[5] = "Back";
+  modeStr = "menu:power";
+  say("EVT mode=menu:power");
+  int pick = runCarousel("POWER", labels, icons, nullptr, 6);
+  modeStr = "anim";
+  if (pick >= 0 && pick <= 2) { pmode = pick; prefs.putInt("pmode", pmode); powerApply(); say("EVT pmode=" + String(pmode)); }
+  else if (pick == 3) wifiSet(!wifiEnabled);
+  else if (pick == 4) { if (bleEnabled && !wifiEnabled) wifiSet(true); bleSet(!bleEnabled); }   // keep one radio on
+}
