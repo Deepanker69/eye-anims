@@ -108,6 +108,7 @@ String loadingWhat = "";           // optional line on the loading screen (a gam
 bool dlAnimate = false;            // download() keeps the loading screen animated while waiting
 bool wifiTried = false, wifiUp = false;
 uint32_t lastWifiTry = 0, lastIndexTry = 0;
+bool wifiScanning = false;
 
 // ---- over-the-air updates (signed) ----
 String reqOta = "";                 // manifest path to check / apply, set by commands or the auto-updater
@@ -235,7 +236,70 @@ void pollSerial() {
   }
 }
 
-bool haveCreds() { return prefs.getString("ssid", "").length() > 0; }
+// ---------- saved Wi-Fi networks (up to 3, most recently added first; NVS s0/p0 .. s2/p2) ----------
+// The robot joins the strongest saved network in range, so home Wi-Fi and a phone hotspot both work without re-entering.
+#define MAX_NETS 3
+String preferNet = "";          // a network just added: tried first on the next connect (so its password gets checked)
+
+String netKey(char k, int i) { char b[4] = {k, (char)('0' + i), 0, 0}; return String(b); }
+int netCount() { int n = 0; while (n < MAX_NETS && prefs.getString(netKey('s', n).c_str(), "").length()) n++; return n; }
+String netSsid(int i) { return prefs.getString(netKey('s', i).c_str(), ""); }
+String netPass(int i) { return prefs.getString(netKey('p', i).c_str(), ""); }
+
+void netsWrite(String *ss, String *ps, int n) {
+  for (int i = 0; i < MAX_NETS; i++) {
+    if (i < n) { prefs.putString(netKey('s', i).c_str(), ss[i]); prefs.putString(netKey('p', i).c_str(), ps[i]); }
+    else { prefs.remove(netKey('s', i).c_str()); prefs.remove(netKey('p', i).c_str()); }
+  }
+}
+
+void netAdd(const String &ssid, const String &pass) {   // to the front; same name = new password; oldest dropped
+  String ss[MAX_NETS], ps[MAX_NETS];
+  int n = 0;
+  ss[n] = ssid; ps[n++] = pass;
+  for (int i = 0; i < netCount() && n < MAX_NETS; i++) if (netSsid(i) != ssid) { ss[n] = netSsid(i); ps[n++] = netPass(i); }
+  netsWrite(ss, ps, n);
+}
+
+bool netForget(const String &ssid) {
+  String ss[MAX_NETS], ps[MAX_NETS];
+  int n = 0, c = netCount();
+  for (int i = 0; i < c; i++) if (netSsid(i) != ssid) { ss[n] = netSsid(i); ps[n++] = netPass(i); }
+  if (n == c) return false;
+  netsWrite(ss, ps, n);
+  return true;
+}
+
+void netsMigrate() {   // before 0.12.0 there was one network in "ssid"/"pass"
+  if (!prefs.isKey("ssid")) return;
+  String ss = prefs.getString("ssid", ""), ps = prefs.getString("pass", "");
+  if (ss.length() && netCount() == 0) netAdd(ss, ps);
+  prefs.remove("ssid"); prefs.remove("pass");
+}
+
+String netsLine() {   // NETS count=2 list=Home|Hotspot   (names cannot contain '|': the WIFI command splits on it)
+  String s = "NETS count=" + String(netCount()) + " list=";
+  for (int i = 0; i < netCount(); i++) { if (i) s += "|"; s += netSsid(i); }
+  return s;
+}
+
+bool haveCreds() { return netCount() > 0; }
+
+// After a scan (n results): saved networks in range, strongest first; a just-added one goes first. Returns how many.
+int netOrder(int n, int *order) {
+  int k = 0, rssi[MAX_NETS];
+  for (int i = 0; i < netCount(); i++) {
+    String ss = netSsid(i);
+    int best = -1000;
+    for (int j = 0; j < n; j++) if (WiFi.SSID(j) == ss && WiFi.RSSI(j) > best) best = WiFi.RSSI(j);
+    if (best == -1000) continue;
+    if (ss == preferNet) best = 1000;
+    int p = k++;
+    while (p > 0 && rssi[p - 1] < best) { order[p] = order[p - 1]; rssi[p] = rssi[p - 1]; p--; }
+    order[p] = i; rssi[p] = best;
+  }
+  return k;
+}
 
 void applySettings() {
   display.setRotation(flipScreen ? 2 : 0);
@@ -340,7 +404,8 @@ void addPhone(const String &tok) {   // newest first; the oldest is dropped when
 void sendStatus() {
   String s = "STATUS v=" FW_VERSION;
   s += " wifi=" + String(WiFi.status() == WL_CONNECTED ? 1 : 0);
-  s += " ssid=" + prefs.getString("ssid", "-");
+  s += " ssid=" + (WiFi.status() == WL_CONNECTED ? WiFi.SSID() : (netCount() ? netSsid(0) : String("-")));
+  s += " nets=" + String(netCount());
   s += " ip=" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("-"));
   s += " rssi=" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0);
   s += " mode=" + modeStr;
@@ -387,7 +452,7 @@ void handleCommand(String line, bool fromBle) {
     return;
   }
 
-  bool passive = cmd == "CLOUD" || cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "GAMES" || cmd == "SHOT";
+  bool passive = cmd == "NETS" || cmd == "CLOUD" || cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "GAMES" || cmd == "SHOT";
   if (!passive) markActivity();
 
   if (cmd == "PING") say("PONG");
@@ -471,7 +536,7 @@ void handleCommand(String line, bool fromBle) {
       say("OK loc " + locCity + " src=" + locSrc);
     }
   }
-  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD CLOUD [ON|OFF|NEWKEY] (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>|BYE|CONNECT|SEC <pin>|SECDONE 0-1)");
+  else if (cmd == "HELP") say("CMDS: PING STATUS LIST HELLO <token> UNPAIR PLAY <name> EYES UPDATE [CHECK] SHOW <clock|weather> WEATHER TIME LOC <lat>,<lon>,<name>[,gps]|AUTO SET <brightness 0-255|flip 0-1|autoupdate 0-1|sleep 0-3600|night 0-1|nightfrom 0-23|nightto 0-23> <n> MENU GAMES GAME <id> TAP HOLD EXIT SHOT WIFI <ssid>|<pass> FORGET RELOAD NETS FORGET [ssid] CLOUD [ON|OFF|NEWKEY] (serial: SCRIPT BEGIN|DATA|RUN, BLESIM <cmd>|BYE|CONNECT|SEC <pin>|SECDONE 0-1)");
   else if (cmd == "STATUS") sendStatus();
   else if (cmd == "LIST") {
     String s = "LIST eyes";   // the built-in face first, then the cloud animations
@@ -535,15 +600,21 @@ void handleCommand(String line, bool fromBle) {
   else if (cmd == "EXIT") { reqExit = true; say("OK exit"); }
   else if (cmd == "WIFI") {
     int bar = arg.indexOf('|');
-    if (bar < 1) { say("ERR use: WIFI <ssid>|<password>"); return; }
-    prefs.putString("ssid", arg.substring(0, bar));
-    prefs.putString("pass", arg.substring(bar + 1));
+    if (bar < 1 || bar > 32) { say("ERR use: WIFI <ssid>|<password>"); return; }
+    netAdd(arg.substring(0, bar), arg.substring(bar + 1));
+    preferNet = arg.substring(0, bar);
     reqWifi = true;
     say("OK wifi saved, connecting");
-  } else if (cmd == "FORGET") {
-    prefs.remove("ssid"); prefs.remove("pass");
-    reqWifi = true;
-    say("OK wifi forgotten");
+    say(netsLine());
+  } else if (cmd == "NETS") say(netsLine());
+  else if (cmd == "FORGET") {   // FORGET = every network, FORGET <ssid> = just that one
+    if (!arg.length()) { netsWrite(nullptr, nullptr, 0); reqWifi = true; say("OK wifi forgotten"); }
+    else if (!netForget(arg)) { say("ERR no saved network " + arg); return; }
+    else {
+      if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == arg) reqWifi = true;   // forgot the one in use: switch
+      say("OK wifi forgotten " + arg);
+    }
+    say(netsLine());
   } else if (cmd == "RELOAD") { reqReload = true; say("OK reload"); }
   else say("ERR unknown command (HELP)");
 }
@@ -618,25 +689,51 @@ void waitService(uint32_t ms) {
 }
 
 // ---------- Wi-Fi / network ----------
+// Looks for the saved networks and joins the strongest one in range (a just-added one is tried first).
 bool connectWiFi() {
-  String ssid = prefs.getString("ssid", ""), pass = prefs.getString("pass", "");
   modeStr = "wifi";
-  connectingFrame(ssid);
+  connectingFrame("looking for WiFi...");
   WiFi.mode(WIFI_STA);
   WiFi.setTxPower(WIFI_POWER_8_5dBm);  // many C3 Super Minis fail to join at full power
-  WiFi.begin(ssid.c_str(), pass.c_str());
+  WiFi.disconnect();
   uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED) {
-    if (interrupted()) return false;
-    if (millis() - t0 > 20000) {
-      sadScreen("WiFi didn't work :(", "check it in the app");
-      say("EVT wifi=fail");
-      WiFi.disconnect();
-      waitService(4000);
-      return false;
+  int found = WIFI_SCAN_FAILED;
+  for (int attempt = 0; attempt < 3 && found < 0; attempt++) {   // a scan right after a disconnect can fail: retry
+    WiFi.scanDelete();
+    delay(300);
+    WiFi.scanNetworks(true);
+    t0 = millis();
+    while (WiFi.scanComplete() == WIFI_SCAN_RUNNING && millis() - t0 < 8000) {
+      if (interrupted()) return false;
+      connectingFrame("looking for WiFi...");
+      delay(60);
     }
-    connectingFrame(ssid);
-    delay(60);
+    found = WiFi.scanComplete();
+  }
+  int order[MAX_NETS];
+  int k = netOrder(found < 0 ? 0 : found, order);
+  WiFi.scanDelete();
+  if (k == 0) { order[0] = 0; k = 1; }   // none seen (hidden network?): try the most recent anyway
+  say("EVT wifi=scan seen=" + String(found < 0 ? 0 : found) + " saved_in_range=" + String(k));
+  preferNet = "";
+  for (int a = 0; a < k; a++) {
+    String ssid = netSsid(order[a]), pass = netPass(order[a]);
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) {
+      if (interrupted()) return false;
+      connectingFrame(ssid);
+      delay(60);
+    }
+    if (WiFi.status() == WL_CONNECTED) break;
+    say("EVT wifi=fail ssid=" + ssid);
+    WiFi.disconnect();
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    sadScreen("WiFi didn't work :(", "check it in the app");
+    say("EVT wifi=fail");
+    waitService(4000);
+    return false;
   }
   wifiUp = true;
   say("EVT wifi=ok ip=" + WiFi.localIP().toString());
@@ -2295,6 +2392,7 @@ void setup() {
   locCity = prefs.getString("city", locCity);
   locSrc = prefs.getString("locsrc", prefs.isKey("city") ? "manual" : "default");
   tzOffset = prefs.getInt("tz", tzOffset);
+  netsMigrate();
   loadCachedLists();
   cloudInit();
   startBLE();
@@ -2323,11 +2421,22 @@ void loop() {
       wifiTried = true;
       lastWifiTry = millis();
       if (connectWiFi()) return;
-    } else if (millis() - lastWifiTry > 30000) {   // later: retry quietly in the background
+    } else if (!wifiScanning && millis() - lastWifiTry > 30000) {   // later: look again quietly in the background
       lastWifiTry = millis();
-      String ssid = prefs.getString("ssid", ""), pass = prefs.getString("pass", "");
       WiFi.disconnect();
-      WiFi.begin(ssid.c_str(), pass.c_str());
+      WiFi.scanNetworks(true);
+      wifiScanning = true;
+    } else if (wifiScanning && WiFi.scanComplete() == WIFI_SCAN_FAILED) {   // failed (radio busy): try again soon
+      wifiScanning = false;
+      WiFi.scanDelete();
+      lastWifiTry = millis() - 25000;
+    } else if (wifiScanning && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {   // scan done: join the best saved one
+      wifiScanning = false;
+      int found = WiFi.scanComplete(), order[MAX_NETS];
+      int k = netOrder(found < 0 ? 0 : found, order);
+      WiFi.scanDelete();
+      int i = k ? order[0] : 0;
+      if (netCount()) { String ss = netSsid(i), ps = netPass(i); WiFi.begin(ss.c_str(), ps.c_str()); }
     }
     runEyes(5000);                          // offline the eyes still live; come back to check the Wi-Fi
     return;

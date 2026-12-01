@@ -113,6 +113,9 @@
   .lock { display:none; } .lock.on { display:inline-flex; border-color:var(--ok); }
   #scanBox { position:fixed; inset:0; z-index:40; display:none; background:rgba(10,6,30,.92); padding:20px; overflow:auto; }
   #scanBox .inner { max-width:480px; margin:0 auto; }
+  .frow { display:flex; align-items:center; gap:8px; background:var(--bg); border-radius:12px; padding:6px 10px; }
+  .frow span { flex:1 1 auto; word-break:break-all; font-weight:700; }
+  .frow button { min-height:38px; padding:4px 12px; flex:0 0 auto; }
   #scanVideo { width:100%; border-radius:16px; background:#000; border:3px solid var(--line); }
   #log { height:150px; overflow:auto; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; color:var(--muted);
     background:var(--bg); border:2px solid var(--line); border-radius:14px; padding:10px; white-space:pre-wrap; }
@@ -200,9 +203,11 @@
     <input id="pass" type="password" autocomplete="off">
     <div class="row" style="margin-top:12px">
       <button class="primary" id="btnWifi" disabled>📡 Save &amp; connect</button>
-      <button class="danger" id="btnForget" disabled>🗑️ Forget Wi-Fi</button>
+      <button class="danger" id="btnForget" disabled>🗑️ Forget all</button>
     </div>
-    <div class="sub" style="margin-top:8px">Sent to the device over Bluetooth and stored on the device only.</div>
+    <label style="margin-top:14px">Saved networks <span class="sub">(up to 3; the robot joins whichever one is in range)</span></label>
+    <div id="netList" style="display:flex;flex-direction:column;gap:8px"><span class="sub">Connect to see them.</span></div>
+    <div class="sub" style="margin-top:8px">Add your home Wi-Fi and your phone’s hotspot: the robot switches by itself. Sent over Bluetooth and stored on the robot only.</div>
   </section>
 
   <section class="card c-anim">
@@ -310,7 +315,7 @@
   const $ = id => document.getElementById(id);
   const P = window.EyeProto;
 
-  let dragging = false, settingTimer = null, wxAsked = false; let gamesSeen = null;
+  let dragging = false, settingTimer = null, wxAsked = false; let gamesSeen = null, netsSeen = null, connectedSsid = '';
   const bus = new EventTarget();
   let device = null, rx = null, tx = null, buf = '', chain = Promise.resolve(), poll = null, current = '';
   const dec = new TextDecoder();
@@ -398,7 +403,8 @@
       $('fwline').textContent = 'Not connected';
       pairUi('');
       for (const id of ['sCity','sPhones','sWifi','sSsid','sIp','sRssi','sMode','sTouch','sUp','sBestF','sBestD']) $(id).textContent = '-';
-      clearInterval(poll); poll = null; wxAsked = false; gamesSeen = null;
+      clearInterval(poll); poll = null; wxAsked = false; gamesSeen = null; netsSeen = null;
+      $('netList').innerHTML = '<span class="sub">Connect to see them.</span>';
     }
   }
 
@@ -500,6 +506,7 @@
     if (m.type === 'status') showStatus(m.data);
     else if (m.type === 'list') showList(m.names);
     else if (m.type === 'games') showGames(m.games);
+    else if (m.type === 'nets') showNets(m.list);
     else if (m.type === 'ok' && m.text === 'auth') onAuthed();
     else if (m.type === 'ok' && m.text.startsWith('loc ')) { toast(m.text === 'loc auto' ? 'Finding the city...' : 'Location saved: ' + m.text.slice(4).replace(/ src=.*/, '')); send('WEATHER', true); send('STATUS', true); }
     else if (m.type === 'weather') showWeather(m.data);
@@ -584,6 +591,8 @@
     const srcName = { gps: 'from GPS', manual: 'picked by you', ip: 'auto', default: 'not set yet' }[d.locsrc];
     $('cityNow').textContent = d.city ? '(now: ' + d.city + (srcName ? ' · ' + srcName : '') + ')' : '';
     if (d.wifi === '1' && !wxAsked) { wxAsked = true; send('WEATHER', true); }
+    if (d.nets !== undefined && d.nets !== netsSeen) { netsSeen = d.nets; send('NETS', true); }
+    connectedSsid = d.wifi === '1' ? d.ssid : '';
     if (!dragging) {
       if (d.bright !== undefined) { $('bright').value = d.bright; $('brightVal').textContent = Math.round(d.bright / 2.55) + '%'; }
       if (d.flip !== undefined) $('flip').checked = d.flip === '1';
@@ -618,6 +627,20 @@
       b.classList.toggle('playing', current === 'anim:' + n);
       b.onclick = () => send('PLAY ' + n);
       box.appendChild(b);
+    }
+  }
+
+  function showNets(list) {
+    const box = $('netList'); box.textContent = '';
+    if (!list.length) { box.innerHTML = '<span class="sub">No network saved yet.</span>'; return; }
+    for (const n of list) {
+      const row = document.createElement('div'); row.className = 'frow';
+      const name = document.createElement('span');
+      name.textContent = '📶 ' + n + (n === connectedSsid ? '  · connected' : '');
+      const b = document.createElement('button'); b.textContent = '🗑️'; b.title = 'Forget ' + n; b.className = 'danger';
+      b.disabled = !rx;   // only over Bluetooth (the internet link must not change the Wi-Fi)
+      b.onclick = () => { if (confirm('Forget "' + n + '" on the robot?')) send('FORGET ' + n); };
+      row.append(name, b); box.appendChild(row);
     }
   }
 
@@ -682,7 +705,7 @@
       try { send(P.wifiCommand($('ssid').value.trim(), $('pass').value)); $('pass').value = ''; }
       catch (e) { toast(e.message); }
     };
-    $('btnForget').onclick = () => { if (confirm('Forget the saved Wi-Fi on the device?')) send('FORGET'); };
+    $('btnForget').onclick = () => { if (confirm('Forget ALL saved Wi-Fi networks on the robot?')) send('FORGET'); };
     // settings: slider moves are throttled so Bluetooth isn't flooded
     function slider(id, key, valId, fmt) {
       const el = $(id);

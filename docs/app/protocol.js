@@ -27,6 +27,8 @@
         .map(([id, title, where]) => ({ id, title, cloud: where === 'cloud' })) };
       case 'UPDATE': return { type: 'update', data: P.parseKeyVals(rest) };
       case 'CLOUD': return { type: 'cloud', data: P.parseKeyVals(rest) };
+      // NETS count=2 list=Home|Hotspot   (saved Wi-Fi networks, newest first)
+      case 'NETS': { const d = P.parseKeyVals(rest); return { type: 'nets', list: (d.list || '').split('|').filter(Boolean) }; }
       case 'WEATHER': return { type: 'weather', data: P.parseKeyVals(rest) };
       case 'TIME': return { type: 'time', data: P.parseKeyVals(rest), text: rest };
       case 'EVT': return { type: 'event', data: P.parseKeyVals(rest), raw: rest };

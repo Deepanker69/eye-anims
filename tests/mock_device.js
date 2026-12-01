@@ -5,7 +5,7 @@
   const SVC = '7e5a0001-eb0b-4a6e-9c1e-3d1f5c0e1a01', RX = '7e5a0002-eb0b-4a6e-9c1e-3d1f5c0e1a01',
         TX = '7e5a0003-eb0b-4a6e-9c1e-3d1f5c0e1a01';
   const state = window.__mock = {
-    authed: false, phones: [], touch: 'tap', pairPrompts: 0, commands: [], played: [],
+    authed: false, phones: [], touch: 'tap', nets: ['Mock Net'], pairPrompts: 0, commands: [], played: [],
     autoupdate: true, otaError: null, otaNewer: true, night: 1, nightfrom: 23, nightto: 7, connects: 0
   };
   const txListeners = [];
@@ -45,7 +45,7 @@
     }
     if (!state.authed && !cloud.viaCloud) return notify('ERR locked: send HELLO <token>');
     switch (cmd) {
-      case 'STATUS': return notify('STATUS v=0.4.0 wifi=1 ssid=Mock Net ip=1.2.3.4 rssi=-50 mode=anim:eyes anims=3 city=Pune locsrc=manual bright=255 flip=0' +
+      case 'STATUS': return notify('STATUS v=0.4.0 wifi=1 ssid=Mock Net ip=1.2.3.4 rssi=-50 mode=anim:eyes anims=3 nets=' + state.nets.length + ' city=Pune locsrc=manual bright=255 flip=0' +
         ' night=' + state.night + ' nightfrom=' + state.nightfrom + ' nightto=' + state.nightto + ' nightnow=0 phones=' + state.phones.length +
         ' touch=0 best_flappy=0 best_dino=0 games=2 heap=100000 up=5 sleep=45 asleep=0 autoupdate=' + (state.autoupdate ? 1 : 0) + ' part=app0 ota=valid');
       case 'LIST': return notify('LIST eyes,happy,love');
@@ -57,6 +57,9 @@
         const parts = arg.split(',');
         return notify('OK loc ' + parts[2] + ' src=' + (parts[3] || 'manual'));
       }
+      case 'NETS': return notify('NETS count=' + state.nets.length + ' list=' + state.nets.join('|'));
+      case 'WIFI': { const n = arg.split('|')[0]; state.nets = [n].concat(state.nets.filter(x => x !== n)).slice(0, 3); notify('OK wifi saved, connecting'); return notify('NETS count=' + state.nets.length + ' list=' + state.nets.join('|')); }
+      case 'FORGET': { if (!arg) state.nets = []; else state.nets = state.nets.filter(x => x !== arg); notify('OK wifi forgotten' + (arg ? ' ' + arg : '')); return notify('NETS count=' + state.nets.length + ' list=' + state.nets.join('|')); }
       case 'GAMES': return notify('GAMES flappy:Flappy:board,dino:Dino run:board,stack:Stack:cloud,heli:Heli Cave:cloud');
       case 'GAME': state.games = (state.games || []).concat(arg); return notify('OK game ' + arg);
       case 'WEATHER': return notify('WEATHER temp=31.2 feels=33.0 code=0 hum=40 wind=9.4 hi=35.1 lo=24.0 day=1 city=Pune');

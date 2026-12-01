@@ -58,6 +58,11 @@ DRIVER = r"""
     ok('over Bluetooth the app also saves the internet link code', await waitFor(() => localStorage.getItem('eyebotLink') === M.linkCode), localStorage.getItem('eyebotLink'));
     ok('"Connect over internet" button appears', await waitFor(() => !$('btnCloud').hidden));
     ok('paired phones shown', await waitFor(() => $('sPhones').textContent === '1'), $('sPhones').textContent);
+    ok('saved networks listed, the connected one marked', await waitFor(() => /Mock Net\s+· connected/.test($('netList').textContent)), $('netList').textContent);
+    $('ssid').value = 'Phone Hotspot'; $('pass').value = 'secret123'; $('btnWifi').click();
+    ok('adding a hotspot keeps the home network (2 saved, newest first)', await waitFor(() => $('netList').querySelectorAll('.frow').length === 2 && /^📶 Phone Hotspot/.test($('netList').textContent)), $('netList').textContent);
+    [...$('netList').querySelectorAll('button')].find(b => b.title === 'Forget Phone Hotspot').click();
+    ok('forget one network sends FORGET <name>', await waitFor(() => M.commands.includes('FORGET Phone Hotspot') && $('netList').querySelectorAll('.frow').length === 1));
     ok('weather tile filled', await waitFor(() => $('wxTemp').textContent.includes('31')));
     ok('animations listed', await waitFor(() => document.querySelectorAll('#anims button').length === 3));
     [...document.querySelectorAll('#anims button')].find(b => b.dataset.name === 'happy').click();
