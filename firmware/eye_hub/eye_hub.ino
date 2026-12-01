@@ -2349,11 +2349,14 @@ void startBLE() {
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   NimBLEAdvertisementData advData, scanData;
   advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
-  advData.addServiceUUID(BLE_SVC_UUID);
-  scanData.setName(bleName.c_str());
-  // "service solicitation" for ANCS (Apple notifications), 128-bit, little-endian: lets an iPhone share notifications
+  // Main packet: "service solicitation" for ANCS (Apple notifications), 128-bit little-endian. iPhones list a BLE
+  // accessory in Settings > Bluetooth only when they see this in the main advertising packet (0.13.0 had it in the
+  // scan response and the robot did not show up). Our own service UUID + name go into the scan response; the app
+  // also finds the robot by name.
   static const uint8_t ancsSol[] = {17, 0x15, 0xD0, 0x00, 0x2D, 0x12, 0x1E, 0x4B, 0x0F, 0xA4, 0x99, 0x4E, 0xCE, 0xB5, 0x31, 0xF4, 0x05, 0x79};
-  scanData.addData(ancsSol, sizeof ancsSol);
+  advData.addData(ancsSol, sizeof ancsSol);
+  scanData.setName(bleName.c_str());
+  scanData.addServiceUUID(BLE_SVC_UUID);
   adv->setAdvertisementData(advData);
   adv->setScanResponseData(scanData);
   adv->start();

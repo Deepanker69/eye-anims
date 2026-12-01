@@ -679,7 +679,7 @@
   // ---- connect / disconnect ----
   async function connect() {
     try {
-      device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
+      device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { namePrefix: 'EyeBot' }], optionalServices: [SVC] });
     } catch (e) { if (e.name !== 'NotFoundError') log('connect: ' + e.message, 'err'); return; }
     $('btnConnect').disabled = true; $('chipText').textContent = 'Connecting...';
     try {
