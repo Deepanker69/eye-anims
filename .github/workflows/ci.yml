@@ -35,6 +35,8 @@ jobs:
           node tests/test_protocol.js
           node tests/test_cloud.js
           node --check tools/eyebot_claude.js
+          python tools/build_claude_bundle.py --check
+          node --check docs/claude/eyebot.js
       - name: Animation codec (JS) + cross-check with Python
         run: |
           node tests/test_anim.js

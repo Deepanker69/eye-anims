@@ -57,6 +57,13 @@ DRIVER = r"""
     ok('status shows up', await waitFor(() => $('sCity').textContent === 'Pune'));
     ok('over Bluetooth the app also saves the internet link code', await waitFor(() => localStorage.getItem('eyebotLink') === M.linkCode), localStorage.getItem('eyebotLink'));
     ok('"Connect over internet" button appears', await waitFor(() => !$('btnCloud').hidden));
+    ok('Claude Code card: commands ready, hidden by default', await waitFor(() => !$('ccCmds').hidden && /hidden/.test($('ccWin').textContent)), $('ccWin').textContent);
+    $('ccShow').click();
+    const cw = $('ccWin').textContent, cn = $('ccNix').textContent;
+    ok('Windows command: download, SHA-256 check, install with the link code', cw.includes('/claude/eyebot.js') && /Get-FileHash .* -ne '[0-9a-f]{64}'/.test(cw) && cw.includes('install ' + M.linkCode), cw);
+    ok('Mac/Linux command: download, SHA-256 check, install with the link code', cn.includes('curl -fsSL') && /echo "[0-9a-f]{64}  /.test(cn) && cn.includes('install ' + M.linkCode), cn);
+    $('ccShow').click();
+    ok('hidden again', /hidden/.test($('ccWin').textContent));
     ok('paired phones shown', await waitFor(() => $('sPhones').textContent === '1'), $('sPhones').textContent);
     ok('Claude usage shown', await waitFor(() => $('sClaude').textContent === 'session 42% · week 13%'), $('sClaude').textContent);
     ok('battery: not connected', $('sBat').textContent === 'not connected', $('sBat').textContent);
@@ -241,6 +248,8 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send((ROOT / "tests" / "mock_device.js").read_bytes(), "text/javascript")
         elif p == "/driver.js":
             self.send(DRIVER.encode(), "text/javascript")
+        elif p == "/claude/eyebot.js.sha256":
+            self.send((ROOT / "docs" / "claude" / "eyebot.js.sha256").read_bytes(), "text/plain")
         elif p in ("/protocol.js", "/cloud.js", "/jsqr.js", "/update.js", "/manifest.webmanifest", "/icon.svg"):
             ct = "text/javascript" if p.endswith(".js") else ("image/svg+xml" if p.endswith(".svg") else "application/json")
             self.send((APP / p[1:]).read_bytes(), ct)

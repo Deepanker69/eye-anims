@@ -116,6 +116,7 @@
   .frow { display:flex; align-items:center; gap:8px; background:var(--bg); border-radius:12px; padding:6px 10px; }
   .frow span { flex:1 1 auto; word-break:break-all; font-weight:700; }
   .frow button { min-height:38px; padding:4px 12px; flex:0 0 auto; }
+  .mono { font:12px/1.4 ui-monospace,Menlo,Consolas,monospace; word-break:break-all; }
   #scanVideo { width:100%; border-radius:16px; background:#000; border:3px solid var(--line); }
   #log { height:150px; overflow:auto; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; color:var(--muted);
     background:var(--bg); border:2px solid var(--line); border-radius:14px; padding:10px; white-space:pre-wrap; }
@@ -316,6 +317,21 @@
     <div class="grid"><span>Best Flappy</span><span id="sBestF">-</span><span>Best Dino</span><span id="sBestD">-</span></div>
   </section>
 
+  <section class="card c-cc" style="--c:#ff9e64">
+    <h2><span class="ico">🤖</span>Claude Code</h2>
+    <div class="sub">Show your Claude usage on the robot and approve Claude Code's requests on it (hold = allow, tap = deny). Works for any Claude account, on any computer with Claude Code and <a href="https://nodejs.org" target="_blank" rel="noopener">Node.js</a>. Paste one line into that computer's terminal:</div>
+    <div id="ccNone" class="sub" style="margin-top:10px">Connect to the robot first (Bluetooth, or 📷 Link for internet) so this phone knows the robot's link code.</div>
+    <div id="ccCmds" hidden>
+      <label>Windows (PowerShell)</label>
+      <div class="frow"><span id="ccWin" class="mono">••••</span><button data-cc="win">📋 Copy</button></div>
+      <label>Mac / Linux (Terminal)</label>
+      <div class="frow"><span id="ccNix" class="mono">••••</span><button data-cc="nix">📋 Copy</button></div>
+      <div class="row" style="margin-top:8px"><button id="ccShow">👁️ Show commands</button></div>
+      <div class="sub" style="margin-top:8px">⚠️ These lines contain your robot's link code: whoever runs them can control your robot. Only use them on your own computers. Lost a computer? Settings → New internet key.
+        The download is checked against its SHA-256 before it runs. Remove it again with <code>node ~/.eyebot/eyebot.js uninstall</code>.</div>
+    </div>
+  </section>
+
   <section class="card c-ota">
     <h2><span class="ico">🚀</span>Updates</h2>
     <div class="grid" style="margin-top:0"><span>Firmware</span><span id="otaVer">-</span></div>
@@ -465,6 +481,7 @@
     const was = linkCode();
     try { localStorage.setItem('eyebotLink', code); } catch (e) {}
     showCloudButton();
+    showClaudeCard();
     if (!quietly && was !== code) toast('☁️ This phone can now also control the robot over the internet');
     return true;
   }
@@ -697,6 +714,31 @@
       ' hours on a ' + (+$('batMah').value || 480) + ' mAh battery in this mode (estimate; measured once a battery is fitted)';
   }
 
+  // ---- Claude Code setup commands (download checked against docs/claude/eyebot.js.sha256) ----
+  let ccSum = '', ccVisible = false;
+  function ccCommands() {
+    const code = linkCode();
+    if (!window.EyeCloud.parseCode(code) || !/^[0-9a-f]{64}$/.test(ccSum)) return null;
+    const url = new URL('../claude/eyebot.js', location.href).href;
+    return {
+      win: `$f="$HOME\\eyebot-setup.js"; iwr ${url} -OutFile $f -UseBasicParsing; if ((Get-FileHash $f -Algorithm SHA256).Hash -ne '${ccSum}') { Remove-Item $f; throw 'download check failed' }; node $f install ${code}; Remove-Item $f`,
+      nix: `f="$HOME/eyebot-setup.js"; curl -fsSL ${url} -o "$f" && echo "${ccSum}  $f" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) >/dev/null && node "$f" install ${code}; rm -f "$f"`
+    };
+  }
+  function showClaudeCard() {
+    const c = ccCommands();
+    $('ccNone').hidden = !!c; $('ccCmds').hidden = !c;
+    if (!c) return;
+    $('ccWin').textContent = ccVisible ? c.win : '•••• (hidden: contains your link code)';
+    $('ccNix').textContent = ccVisible ? c.nix : '•••• (hidden: contains your link code)';
+    $('ccShow').textContent = ccVisible ? '🙈 Hide commands' : '👁️ Show commands';
+  }
+  async function loadClaudeSum() {
+    try { const r = await fetch(new URL('../claude/eyebot.js.sha256', location.href).href, { cache: 'no-store' }); ccSum = (await r.text()).trim(); }
+    catch (e) { ccSum = ''; }
+    showClaudeCard();
+  }
+
   function showNets(list) {
     const box = $('netList'); box.textContent = '';
     if (!list.length) { box.innerHTML = '<span class="sub">No network saved yet.</span>'; return; }
@@ -763,6 +805,15 @@
     $('scanClose').onclick = closeScanner;
     $('linkPasteGo').onclick = () => linked($('linkPaste').value.trim());
     showCloudButton();
+    loadClaudeSum();
+    $('ccShow').onclick = () => { ccVisible = !ccVisible; showClaudeCard(); };
+    document.querySelectorAll('[data-cc]').forEach(b => {
+      b.onclick = async () => {
+        const c = ccCommands(); if (!c) return;
+        try { await navigator.clipboard.writeText(c[b.dataset.cc]); toast('Copied: paste it into the terminal of that computer'); }
+        catch (e) { ccVisible = true; showClaudeCard(); toast('Copy blocked by the browser: select the text and copy it'); }
+      };
+    });
     $('btnPair').onclick = hello;
     $('btnDisconnect').onclick = () => {
       if (device && device.gatt.connected) device.gatt.disconnect();

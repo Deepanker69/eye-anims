@@ -482,15 +482,17 @@ void callScreen(const char *app, const char *name, uint32_t since) {
   display.display();
 }
 
-void claudeScreen(int h5, const char *h5reset, int d7, const char *d7reset, bool have, uint32_t age) {
+void claudeScreen(const char *name, int h5, const char *h5reset, int d7, const char *d7reset, bool have, uint32_t age, int page, int pages) {
   display.clearDisplay();
-  headerBar("CLAUDE", -1, 0);
+  char head[24];
+  snprintf(head, sizeof head, name[0] ? "CLAUDE %s" : "CLAUDE", name);
+  headerBar(head, pages > 1 ? page : -1, pages > 1 ? pages : 0);
   display.setTextSize(1);
   display.setTextColor(W_);
   if (!have) {
     textCentered("no data yet", 22, 1, W_);
-    textCentered("use Claude Code on", 36, 1, W_);
-    textCentered("your PC to fill it", 46, 1, W_);
+    textCentered("set up a computer:", 36, 1, W_);
+    textCentered("app > Claude Code", 46, 1, W_);
     display.display();
     return;
   }
@@ -507,7 +509,10 @@ void claudeScreen(int h5, const char *h5reset, int d7, const char *d7reset, bool
     if (val[i] > 0) display.fillRoundRect(1, y + 10, (SCREEN_W - 2) * min(val[i], 100) / 100, 5, 2, W_);
     if (rs[i][0]) { display.setCursor(0, y + 17); display.print("resets "); display.print(rs[i]); }
   }
-  if (age > 600) { display.fillRect(0, 0, 128, 11, W_); display.setTextColor(B_); display.setCursor(4, 2); display.print((String("CLAUDE  ") + (age / 60) + " min old").c_str()); display.setTextColor(W_); }
+  if (age > 600) {                                      // stale: say how old
+    display.fillRect(70, 1, 57, 9, W_); display.setTextColor(B_);
+    display.setCursor(72, 2); display.print((String(age / 60) + "m old").c_str()); display.setTextColor(W_);
+  }
   display.display();
 }
 
