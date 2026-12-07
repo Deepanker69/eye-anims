@@ -10,6 +10,30 @@
 int batSimMv = 0;                           // serial test hook: BATSIM <mV> (0 = real reading)
 int batWarned = 100;
 
+// Charging without the CHRG wire: plugging the charger in makes the battery voltage jump up (charge current x the
+// cell's resistance, ~0.1-0.2 V on a small LiPo) and unplugging makes it drop. History of the smoothed voltage, one
+// sample per 2 s reading; ordinary load changes (games, Wi-Fi) move it far less than the threshold.
+#define BAT_HIST 30                         // 60 s
+#define BAT_STEP_MV 50                      // jump within 20 s = charger plugged in / pulled out
+#define BAT_FALL_MV 25                      // falling this much over 60 s = not charging (catches a missed unplug)
+int16_t batHist[BAT_HIST];
+uint8_t batHistN = 0, batHistAt = 0;
+bool batSoftChg = false;
+
+static int batAgo(int samples) { return batHist[(batHistAt + BAT_HIST - samples) % BAT_HIST]; }
+
+static void batSoftTick(int mv) {
+  if (batHistN >= 10) {
+    int d20 = mv - batAgo(10);
+    if (d20 >= BAT_STEP_MV) batSoftChg = true;
+    else if (d20 <= -BAT_STEP_MV) batSoftChg = false;
+  }
+  if (batSoftChg && batHistN >= BAT_HIST && batAgo(BAT_HIST) - mv >= BAT_FALL_MV) batSoftChg = false;
+  batHist[batHistAt] = (int16_t)mv;
+  batHistAt = (batHistAt + 1) % BAT_HIST;
+  if (batHistN < BAT_HIST) batHistN++;
+}
+
 void batInit() {
   batOn = prefs.getBool("battery", false);
   batShow = prefs.getBool("batshow", true);
@@ -39,7 +63,10 @@ void batTick() {
   }
   if (mv < 2500) { batPct = -1; batMv = mv; return; }                // nothing connected
   batMv = (batMv > 2500 && !batSimMv) ? (batMv * 3 + mv) / 4 : mv;   // smoothing (not for the test hook)
-  batChg = !batSimMv && digitalRead(BAT_CHG_PIN) == LOW;
+  if (!batSimMv) batSoftTick(batMv);
+  bool was = batChg;
+  batChg = !batSimMv && (digitalRead(BAT_CHG_PIN) == LOW || batSoftChg);   // the CHRG wire, or the voltage jump
+  if (batChg != was) say(String("EVT charging=") + (batChg ? 1 : 0) + " mv=" + String(batMv));
   int p = batPercent(batMv);
   batPct = p;
   if (!batChg && batPct <= 5 && batWarned > 5) { batWarned = 5; notifPush("Battery", "Battery almost empty", "please charge me!", false, false, 0, 0); }
