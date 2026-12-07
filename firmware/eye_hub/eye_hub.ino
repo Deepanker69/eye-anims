@@ -190,6 +190,7 @@ volatile bool callActive = false, ancsWant = false;   // a call is ringing; iPho
 volatile uint16_t ancsHandle = 0;
 bool askPending = false;                             // Claude Code is waiting for allow / deny (notify.ino)
 bool batOn = false, batChg = false;
+bool batShow = true;                                 // battery icon on the eyes always (false: only when low / charging)
 bool wifiEnabled = true, bleEnabled = true;          // power.ino switches
 bool cmdFromCloud = false;                           // the command being handled came over the internet
 bool resting = false;                                // Saver deep rest: screen off while asleep (power.ino)
@@ -495,7 +496,7 @@ void sendStatus() {
   s += " secure=" + String(bleSecure ? 1 : 0);
   s += " cloud=" + String(cloudState());
   s += " notify=" + String(notifyOn ? 1 : 0) + " notifyall=" + String(notifyAll ? 1 : 0) + " ancs=" + String(ancsReady ? 1 : 0);
-  s += " battery=" + String(batOn ? 1 : 0) + " bat=" + batStatus() + " batmv=" + String(batMv) + " chg=" + String(batChg ? 1 : 0);
+  s += " battery=" + String(batOn ? 1 : 0) + " bat=" + batStatus() + " batmv=" + String(batMv) + " chg=" + String(batChg ? 1 : 0) + " batshow=" + String(batShow ? 1 : 0);
   s += " claude=" + claudeStatus();
   s += powerStatus();
   s += String(" face=") + FACES[faceIdx].id;
@@ -660,10 +661,11 @@ void handleCommand(String line, bool fromBle) {
       prefs.putInt("sleep", sleepAfterSec);
       lastActivity = millis();
       say("OK sleep " + String(sleepAfterSec));
-    } else if (key == "notify" || key == "notifyall" || key == "battery") {
+    } else if (key == "notify" || key == "notifyall" || key == "battery" || key == "batshow") {
       bool v = val.toInt() != 0;
       if (key == "notify") { notifyOn = v; prefs.putBool("notify", v); }
       else if (key == "notifyall") { notifyAll = v; prefs.putBool("notifyall", v); }
+      else if (key == "batshow") { batShow = v; prefs.putBool("batshow", v); }
       else { prefs.putBool("battery", v); batInit(); if (!v) batPct = -1; }
       say("OK " + key + " " + String(v ? 1 : 0));
     } else if (key == "night" || key == "nightfrom" || key == "nightto") {
@@ -2481,7 +2483,7 @@ void runEyes(uint32_t maxMs) {
       waitService(1000);
       break;
     }
-    batOverlay(114, 0);                                  // battery icon when low / charging
+    batOverlay(114, 0);                                  // battery icon (always, or only when low / charging)
     display.display();
     if (maxMs && millis() - start >= maxMs) break;
     long wait = (long)frameMs - (long)(millis() - t0);

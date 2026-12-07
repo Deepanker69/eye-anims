@@ -298,6 +298,9 @@
     <label class="row" style="margin-top:12px;color:var(--text);font-size:1rem;gap:10px">
       <input id="batteryOn" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 🔋 A battery is connected (measured on GPIO3)
     </label>
+    <label class="row" style="margin-top:6px;color:var(--text);font-size:1rem;gap:10px">
+      <input id="batShow" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> …show the battery on the eyes all the time (off = only when low or charging)
+    </label>
     <div class="row" style="margin-top:14px">
       <button id="btnUnpair" class="danger" disabled>📵 Forget all paired phones</button>
     </div>
@@ -446,7 +449,7 @@
     $('btnDisconnect').disabled = !on;
     if (on) $('welcome').style.display = 'none';
     $('lockChip').classList.remove('on');
-    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','brightBat','restSel','wifiOn','bleOn','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','batShow','brightBat','restSel','wifiOn','bleOn','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     document.querySelectorAll('.cloudgame').forEach(b => { b.disabled = !on; });
     if (on && cloudConn) for (const id of ['btnWifi', 'btnForget', 'btnUnpair']) $(id).disabled = true;   // not over the internet
@@ -659,6 +662,7 @@
       if (d.pmode !== undefined) showPower(d);
       if (d.notify !== undefined) { $('notifyOn').checked = d.notify === '1'; $('notifyAll').checked = d.notifyall === '1'; }
       if (d.battery !== undefined) $('batteryOn').checked = d.battery === '1';
+      if (d.batshow !== undefined) $('batShow').checked = d.batshow === '1';
       if (d.night !== undefined) {
         $('night').checked = d.night === '1';
         if (document.activeElement !== $('nightFrom')) $('nightFrom').value = d.nightfrom;
@@ -844,6 +848,7 @@
     $('notifyOn').onchange = () => send('SET notify ' + ($('notifyOn').checked ? 1 : 0));
     $('notifyAll').onchange = () => send('SET notifyall ' + ($('notifyAll').checked ? 1 : 0));
     $('batteryOn').onchange = () => send('SET battery ' + ($('batteryOn').checked ? 1 : 0));
+    $('batShow').onchange = () => send('SET batshow ' + ($('batShow').checked ? 1 : 0));
     $('nightFrom').onchange = () => send('SET nightfrom ' + $('nightFrom').value);
     $('nightTo').onchange = () => send('SET nightto ' + $('nightTo').value);
     document.querySelectorAll('#powModes button').forEach(b => { b.onclick = () => send('SET pmode ' + b.dataset.m); });

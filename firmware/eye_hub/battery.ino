@@ -12,6 +12,7 @@ int batWarned = 100;
 
 void batInit() {
   batOn = prefs.getBool("battery", false);
+  batShow = prefs.getBool("batshow", true);
   if (batOn) { pinMode(BAT_PIN, INPUT); pinMode(BAT_CHG_PIN, INPUT_PULLUP); analogSetPinAttenuation(BAT_PIN, ADC_11db); }
 }
 
@@ -53,10 +54,10 @@ void batCommand(const String &cmd, const String &arg) {   // BATSIM <mV> (serial
 
 String batStatus() { return batPct < 0 ? String("-1") : String(batPct); }
 
-// Small battery icon (12 x 6) at (x, y) for the eyes / clock; blinks when low.
+// Small battery icon (12 x 6) at (x, y) on the eyes; blinks when low. SET batshow 0 = only when low / charging.
 void batOverlay(int x, int y) {
   if (!batOn || batPct < 0) return;
-  if (batPct > 20 && !batChg) return;                 // only when it matters: low or charging
+  if (!batShow && batPct > 20 && !batChg) return;
   if (batPct <= 15 && !batChg && (millis() / 500) % 2) return;
   batteryIcon(x, y, batPct, batChg);
 }

@@ -160,7 +160,9 @@ void runPowerMenu() {
   labels[5] = "Back";
   modeStr = "menu:power";
   say("EVT mode=menu:power");
-  int pick = runCarousel("POWER", labels, icons, nullptr, 6);
+  char title[24] = "POWER";                                    // with the battery: "POWER 87%" / "POWER 87% +" (charging)
+  if (batOn && batPct >= 0) snprintf(title, sizeof title, "POWER %d%%%s", batPct, batChg ? " +" : "");
+  int pick = runCarousel(title, labels, icons, nullptr, 6);
   modeStr = "anim";
   if (pick >= 0 && pick <= 2) { pmode = pick; prefs.putInt("pmode", pmode); powerApply(); say("EVT pmode=" + String(pmode)); }
   else if (pick == 3) wifiSet(!wifiEnabled);
