@@ -2483,7 +2483,7 @@ void runEyes(uint32_t maxMs) {
       waitService(1000);
       break;
     }
-    batOverlay(114, 0);                                  // battery icon (always, or only when low / charging)
+    batOverlay(107, 0);                                // battery icon (always, or only when low / charging)
     display.display();
     if (maxMs && millis() - start >= maxMs) break;
     long wait = (long)frameMs - (long)(millis() - t0);

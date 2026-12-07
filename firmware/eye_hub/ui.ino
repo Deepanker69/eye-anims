@@ -516,13 +516,31 @@ void claudeScreen(const char *name, int h5, const char *h5reset, int d7, const c
   display.display();
 }
 
-void batteryIcon(int x, int y, int pct, bool chg) {   // 12 x 6
-  display.fillRect(x - 1, y, 15, 8, B_);
-  display.drawRect(x, y + 1, 11, 6, W_);
-  display.fillRect(x + 11, y + 3, 2, 2, W_);
-  int w = 9 * constrain(pct, 0, 100) / 100;
-  if (w > 0) display.fillRect(x + 1, y + 2, w, 4, W_);
-  if (chg) { display.drawLine(x + 6, y + 1, x + 4, y + 4, B_); display.drawLine(x + 4, y + 4, x + 7, y + 4, B_); display.drawLine(x + 7, y + 4, x + 5, y + 7, B_); }
+// 3 x 5 pixel digits (and '%') for the battery icon: 5 rows of 3 bits, top row in the high bits.
+static const uint16_t TINY35[11] = {
+  0x7B6F, 0x2C97, 0x73E7, 0x72CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF,   // 0-9
+  0x52A5                                                                    // %
+};
+static void tinyGlyph(int x, int y, uint16_t g, uint16_t c) {
+  for (int i = 0; i < 15; i++)
+    if (g & (1 << (14 - i))) display.drawPixel(x + i % 3, y + i / 3, c);
+}
+
+// Battery with the percentage inside: 21 x 9 at (x, y) (outline 19 x 9 + nub); a lightning bolt left of it while charging.
+void batteryIcon(int x, int y, int pct, bool chg) {
+  pct = constrain(pct, 0, 100);
+  display.fillRect(chg ? x - 7 : x - 1, y, chg ? 29 : 23, 10, B_);
+  display.drawRect(x, y, 19, 9, W_);
+  display.fillRect(x + 19, y + 3, 2, 3, W_);
+  char s[5];
+  int n = snprintf(s, sizeof s, "%d%%", pct);
+  int tx = x + (19 - (n * 4 - 1)) / 2;
+  for (int i = 0; i < n; i++) tinyGlyph(tx + i * 4, y + 2, TINY35[s[i] == '%' ? 10 : s[i] - '0'], W_);
+  if (chg) {
+    display.drawLine(x - 3, y, x - 5, y + 4, W_);
+    display.drawLine(x - 5, y + 4, x - 2, y + 4, W_);
+    display.drawLine(x - 2, y + 4, x - 4, y + 8, W_);
+  }
 }
 
 // Claude Code wants permission: tool + what, hold = allow (bar fills), tap = deny.

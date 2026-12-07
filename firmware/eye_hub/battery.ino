@@ -54,7 +54,7 @@ void batCommand(const String &cmd, const String &arg) {   // BATSIM <mV> (serial
 
 String batStatus() { return batPct < 0 ? String("-1") : String(batPct); }
 
-// Small battery icon (12 x 6) at (x, y) on the eyes; blinks when low. SET batshow 0 = only when low / charging.
+// Battery icon with the % (21 x 9) at (x, y) on the eyes; blinks when low. SET batshow 0 = only when low / charging.
 void batOverlay(int x, int y) {
   if (!batOn || batPct < 0) return;
   if (!batShow && batPct > 20 && !batChg) return;
