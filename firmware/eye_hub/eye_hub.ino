@@ -1512,29 +1512,49 @@ static void slFrame(int &st, uint32_t &stateStart, int &popCX, int &popCY, int &
   display.display();
 }
 
+// Nap (on battery, after `rest` minutes asleep): the cheapest picture that still shows the robot is on.
+// Two thin closed eyes and one small "z" that climbs a step every 2 s, at the lowest contrast. One screen update
+// per 2 s instead of 15-30 a second, so the CPU and the I2C bus are idle almost all the time.
+#define NAP_STEP_MS 2000
+static void napFrame(uint32_t n) {
+  display.clearDisplay();
+  for (int dx = -SL_EYE_HALF_W; dx <= SL_EYE_HALF_W; dx += 1) {   // 1-pixel lids (the normal ones are 2 px)
+    float t = (float)dx / SL_EYE_HALF_W;
+    int y = SL_EYE_Y + 6 + (int)roundf(SL_EYE_DEPTH * (1.0f - t * t));
+    display.drawPixel(SL_EYE_L_X + dx, y, SSD1306_WHITE);
+    display.drawPixel(SL_EYE_R_X + dx, y, SSD1306_WHITE);
+  }
+  int s = n % 4;                                     // z climbs 3 steps, then a blank step
+  if (s < 3) slZ(104 + s * 5, 40 - s * 10, 5 + s);
+  batOverlay(107, 0);
+  display.display();
+}
+
 void runSleepScreen() {
   sleeping = true;
   wakeReq = false;
   modeStr = "sleep";
   say("EVT mode=sleep");
   int st = 0, popCX = 0, popCY = 0, popR = 0;
-  uint32_t stateStart = millis(), asleepAt = millis();
+  uint32_t stateStart = millis(), asleepAt = millis(), napAt = 0, napN = 0;
   while (true) {
     uint32_t t0 = millis();
     service();
     touchUpdate();
     evPress = evTap = evHold = evLong = false;       // while asleep a touch only wakes the robot
     if (wakeReq || pendingRequest()) break;
-    if (restDue(millis() - asleepAt)) {               // Saver: deep rest, screen off (a touch / message wakes it)
-      if (!resting) { resting = true; display.ssd1306_command(SSD1306_DISPLAYOFF); say("EVT rest=1"); }
-      delay(150);
+    if (restDue(millis() - asleepAt)) {               // nap: dim, one frame per 2 s (a touch / message wakes it)
+      if (!resting) { resting = true; powerApply(); say("EVT rest=1"); napAt = 0; }
+      if (!napAt || millis() - napAt >= NAP_STEP_MS) { napAt = millis() ? millis() : 1; napFrame(napN++); }
+      delay(100);
       continue;
     }
     slFrame(st, stateStart, popCX, popCY, popR);
-    long wait = (long)SL_FRAME_MS - (long)(millis() - t0);
+    uint32_t frame = powerMode() ? SL_FRAME_MS * 2 : SL_FRAME_MS;   // 15 fps on battery: looks the same, half the work
+    long wait = (long)frame - (long)(millis() - t0);
     if (wait > 0) delay(wait);
   }
-  if (resting) { resting = false; display.ssd1306_command(SSD1306_DISPLAYON); say("EVT rest=0"); }
+  if (resting) { resting = false; powerApply(); say("EVT rest=0"); }
   sleeping = false;
   wakeReq = false;
   wakeAt = millis();

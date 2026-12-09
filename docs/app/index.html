@@ -258,8 +258,8 @@
     <details style="margin-top:10px"><summary class="sub">Advanced</summary>
       <label for="brightBat">Brightness on battery <span id="brightBatVal" class="sub"></span></label>
       <input id="brightBat" type="range" min="10" max="255" step="5" value="180" disabled>
-      <label for="restSel">Saver: screen off after sleeping</label>
-      <select id="restSel" disabled><option value="0">Never</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select>
+      <label for="restSel">On battery: nap (dim, very low power) after sleeping (Saver: half the time)</label>
+      <select id="restSel" disabled><option value="0">Never</option><option value="2">2 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select>
       <label class="row" style="margin-top:12px;color:var(--text);font-size:1rem;gap:10px"><input id="wifiOn" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 📶 Wi-Fi (cloud animations, games, weather, internet control, updates)</label>
       <label class="row" style="margin-top:6px;color:var(--text);font-size:1rem;gap:10px"><input id="bleOn" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 🔵 Bluetooth (this app over Bluetooth, iPhone notifications)</label>
       <label for="batMah">Battery size (for the estimate)</label>
@@ -695,7 +695,8 @@
   // ---- power: estimated hours on the battery for the chosen mode and switches (rough average currents, mA) ----
   function estHours(mode, wifi, ble, bright) {
     let ma = [45, 30, 26][mode] * (wifi ? 1 : 0.35) + (ble ? (mode ? 3 : 7) : 0) + 4 + 16 * (bright / 255) * (mode === 2 ? 0.66 : 1);
-    if (mode === 2) ma *= 0.75;                             // deep rest while nobody is around
+    ma *= 2.1;                                              // measured: Balanced without naps ran ~4 h on 480 mAh
+    if (mode) ma *= mode === 2 ? 0.6 : 0.7;                 // naps while nobody is around (to be re-measured)
     const mah = Math.max(50, +$('batMah').value || 480) * 0.85;
     return mah / ma;
   }

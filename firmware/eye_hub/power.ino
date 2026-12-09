@@ -2,7 +2,9 @@
 // On USB the robot always runs Full. On battery it uses the chosen mode (default Balanced):
 //   Full      160 MHz, Wi-Fi light power save, fast Bluetooth advertising, USB brightness
 //   Balanced  80 MHz while idle (160 in games), Wi-Fi power save, slow advertising (~1 s), battery brightness
-//   Saver     Balanced + deeper Wi-Fi power save, dimmer, and "deep rest" (screen off) after `rest` min asleep
+//   Saver     Balanced + deeper Wi-Fi power save, dimmer, and naps after half the `rest` time
+// On battery, after `rest` min asleep the robot naps: dim closed eyes + a slow "z" (1 frame / 2 s), deepest Wi-Fi
+// power save. Still reachable: Claude, approvals, notifications and a touch wake it.
 // Nothing visible changes: the eyes need far less than 80 MHz, and commands arrive ~0.1-0.3 s later at most.
 // Wi-Fi and Bluetooth can also be switched off (SET wifi / ble), but never both from a phone (no lock-out):
 // the robot's own Power screen can always switch them back on.
@@ -12,7 +14,7 @@
 #define USB_STDBY_PIN 0
 int pmode = 1;                       // chosen mode on battery: 0 Full, 1 Balanced, 2 Saver
 int brightBat = 180;                 // brightness on battery (Balanced; Saver uses 2/3 of it)
-int restMin = 10;                    // Saver: deep rest after this many minutes asleep (0 = never)
+int restMin = 5;                     // on battery: nap after this many minutes asleep (0 = never)
 int powerSim = 0;                    // serial test hook POWERSIM: 0 real, 1 USB, 2 battery
 int appliedMode = -1;
 
@@ -20,7 +22,7 @@ int appliedMode = -1;
 void powerInit() {
   pmode = constrain(prefs.getInt("pmode", 1), 0, 2);
   brightBat = constrain(prefs.getInt("brightbat", 180), 0, 255);
-  restMin = constrain(prefs.getInt("rest", 10), 0, 240);
+  restMin = constrain(prefs.getInt("rest", 5), 0, 240);
   wifiEnabled = prefs.getBool("wifion", true);
   bleEnabled = prefs.getBool("bleon", true);
   if (!wifiEnabled && !bleEnabled) bleEnabled = true;          // never boot unreachable
@@ -36,6 +38,7 @@ bool onUsb() {
 int powerMode() { return onUsb() ? 0 : pmode; }                // the mode in effect right now
 
 int powerBrightness() {
+  if (resting) return 1;                                       // nap: lowest contrast, still visible
   int m = powerMode();
   if (m == 0) return brightness;
   int b = min(brightness, brightBat);
@@ -56,7 +59,7 @@ static void powerAdvInterval(int m) {
 void powerApply() {
   int m = powerMode();
   if (!inGame) setCpuFrequencyMhz(m == 0 ? 160 : 80);
-  if (wifiEnabled && WiFi.getMode() != WIFI_OFF) WiFi.setSleep(m == 2 ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
+  if (wifiEnabled && WiFi.getMode() != WIFI_OFF) WiFi.setSleep((m == 2 || resting) ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
   if (m != appliedMode) powerAdvInterval(m);
   applySettings();
   if (m != appliedMode) say("EVT power=" + String(onUsb() ? "usb" : "battery") + " mode=" + String(m) + " mhz=" + String(getCpuFrequencyMhz()));
@@ -146,8 +149,13 @@ String powerStatus() {
          " brightbat=" + String(brightBat) + " rest=" + String(restMin) + " resting=" + String(resting ? 1 : 0);
 }
 
-// Saver only: has the robot been asleep long enough to switch the screen off?
-bool restDue(uint32_t asleepMs) { return powerMode() == 2 && restMin > 0 && asleepMs > (uint32_t)restMin * 60000UL; }
+// On battery (Balanced / Saver): has the robot been asleep long enough to nap? (Saver naps after half the time.)
+bool restDue(uint32_t asleepMs) {
+  int m = powerMode();
+  if (m == 0 || restMin <= 0) return false;
+  uint32_t after = (uint32_t)restMin * 60000UL;
+  return asleepMs > (m == 2 ? after / 2 : after);
+}
 
 // The robot's own Power screen (menu): modes + Wi-Fi / Bluetooth switches. Works even with both radios off.
 void runPowerMenu() {

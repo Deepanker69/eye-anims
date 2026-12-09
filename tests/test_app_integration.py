@@ -76,7 +76,7 @@ DRIVER = r"""
     document.querySelector('#powModes button[data-m="2"]').click();
     ok('Saver button sends SET pmode 2 and becomes selected', await waitFor(() => M.commands.includes('SET pmode 2') && document.querySelector('#powModes button[data-m="2"]').classList.contains('primary')));
     const est = parseFloat($('powEst').textContent.replace('≈ ', ''));
-    ok('Saver estimate is longer than Full would be', est > 8, $('powEst').textContent);
+    ok('Saver estimate is longer than Full would be', est > 5, $('powEst').textContent);   // Full ~ 3.3 h on 480 mAh
     window.confirm = () => false;
     $('wifiOn').checked = false; $('wifiOn').onchange();
     ok('switching Wi-Fi off asks first (cancel keeps it on)', $('wifiOn').checked === true && !M.commands.includes('SET wifi 0'));
