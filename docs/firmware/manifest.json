@@ -1,7 +1,7 @@
 {
-  "version": "0.16.1",
-  "bin": "firmware/eye_hub-0.16.1.bin",
-  "size": 1579120,
-  "sha256": "5e6862e0c819449c5dbd07673018dbafb7ca5c47660148772df0e30408b3b164",
-  "sig": "30450221008a990e77ad3e799557bbd3e4914a8e3f2869254366f354cde032bf702cf9680d02206ed4e48e176c8114b482c3a83f0b8b50c75cd5cd69ed1bcccfc88ef2fdc4de79"
+  "version": "0.17.0",
+  "bin": "firmware/eye_hub-0.17.0.bin",
+  "size": 1580016,
+  "sha256": "d2bb68088bc296c120a73c03c4d0e50a2c10ed1161dbf9c6d18c8cecdfe93dad",
+  "sig": "30450221008cefd54f25bd32590454df1acca75f7230804cccd8f097ed7ad508b657ee73c10220205e851bede93872623a7104dab02761f537443d8bbc1c33d5506a58eddaa2fb"
 }

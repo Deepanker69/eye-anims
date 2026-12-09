@@ -193,7 +193,9 @@ bool batOn = false, batChg = false;
 bool batShow = true;                                 // battery icon on the eyes always (false: only when low / charging)
 bool wifiEnabled = true, bleEnabled = true;          // power.ino switches
 bool cmdFromCloud = false;                           // the command being handled came over the internet
-bool resting = false;                                // Saver deep rest: screen off while asleep (power.ino)
+bool resting = false;                                // napping on battery (power.ino: napEnter / napLeave)
+bool napRadioOff = false;                            // deep nap: Wi-Fi switched off for the nap (wifiKeepAlive waits)
+uint32_t wifiGraceUntil = 0;                         // a planned Wi-Fi reconnect is running: keep-alive leaves it alone
 int batMv = 0, batPct = -1;                          // -1 = no battery / battery reading off
 volatile uint32_t secStart = 0;
 bool secSim = false, secFresh = false;
@@ -316,7 +318,9 @@ bool wifiConnecting = false;   // connectWiFi() is running (it does its own scan
 // saved network in range (e.g. back to the home Wi-Fi when the phone hotspot goes away). The ESP32's own
 // auto-reconnect only retries the network it lost, so it is switched off.
 void wifiKeepAlive() {
-  if (!wifiEnabled || !wifiTried || wifiConnecting || !haveCreds()) return;
+  if (!wifiEnabled || napRadioOff || !wifiTried || wifiConnecting || !haveCreds()) return;
+  if (wifiGraceUntil && (int32_t)(millis() - wifiGraceUntil) < 0 && WiFi.status() != WL_CONNECTED) return;
+  wifiGraceUntil = 0;
   if (WiFi.status() == WL_CONNECTED) {
     if (wifiScanning) { wifiScanning = false; WiFi.scanDelete(); }
     if (!wifiUp) {                               // (re)connected in the background
@@ -1544,7 +1548,7 @@ void runSleepScreen() {
     evPress = evTap = evHold = evLong = false;       // while asleep a touch only wakes the robot
     if (wakeReq || pendingRequest()) break;
     if (restDue(millis() - asleepAt)) {               // nap: dim, one frame per 2 s (a touch / message wakes it)
-      if (!resting) { resting = true; powerApply(); say("EVT rest=1"); napAt = 0; }
+      if (!resting) { napEnter(); napAt = 0; }
       if (!napAt || millis() - napAt >= NAP_STEP_MS) { napAt = millis() ? millis() : 1; napFrame(napN++); }
       delay(100);
       continue;
@@ -1554,7 +1558,7 @@ void runSleepScreen() {
     long wait = (long)frame - (long)(millis() - t0);
     if (wait > 0) delay(wait);
   }
-  if (resting) { resting = false; powerApply(); say("EVT rest=0"); }
+  if (resting) napLeave();
   sleeping = false;
   wakeReq = false;
   wakeAt = millis();

@@ -11,8 +11,12 @@
 // USB detection needs the battery feature (battery.ino): TP4056 CHRG -> GPIO1, STDBY -> GPIO0 (either low = USB).
 // (Arduino appends this tab after eye_hub.ino: eye_hub.ino only calls the functions here.)
 
+#include <esp_wifi.h>
+
 #define USB_STDBY_PIN 0
-int pmode = 1;                       // chosen mode on battery: 0 Full, 1 Balanced, 2 Saver
+#define NAP_LISTEN 10                // nap: wake for every 10th beacon (~1 s) instead of every 3rd (~0.3 s)
+bool napWifi = false;                // deep nap: Wi-Fi off while napping (SET napwifi)
+int pmode = 1;                      // chosen mode on battery: 0 Full, 1 Balanced, 2 Saver
 int brightBat = 180;                 // brightness on battery (Balanced; Saver uses 2/3 of it)
 int restMin = 5;                     // on battery: nap after this many minutes asleep (0 = never)
 int powerSim = 0;                    // serial test hook POWERSIM: 0 real, 1 USB, 2 battery
@@ -23,6 +27,7 @@ void powerInit() {
   pmode = constrain(prefs.getInt("pmode", 1), 0, 2);
   brightBat = constrain(prefs.getInt("brightbat", 180), 0, 255);
   restMin = constrain(prefs.getInt("rest", 5), 0, 240);
+  napWifi = prefs.getBool("napwifi", false);
   wifiEnabled = prefs.getBool("wifion", true);
   bleEnabled = prefs.getBool("bleon", true);
   if (!wifiEnabled && !bleEnabled) bleEnabled = true;          // never boot unreachable
@@ -64,6 +69,47 @@ void powerApply() {
   applySettings();
   if (m != appliedMode) say("EVT power=" + String(onUsb() ? "usb" : "battery") + " mode=" + String(m) + " mhz=" + String(getCpuFrequencyMhz()));
   appliedMode = m;
+}
+
+// ---- nap (runSleepScreen in eye_hub.ino) ----
+// Wi-Fi in the nap either stays connected but listens less often (the access point keeps messages for us meanwhile:
+// commands arrive up to ~1 s later), or with "deep nap" is switched off completely until the robot wakes. Changing
+// the listen interval needs a quick re-association (~1-3 s, the internet link resumes by itself: its session and
+// QoS 1 messages are kept by the broker).
+static void napListenLonger() {
+  wifi_config_t c;
+  if (WiFi.status() != WL_CONNECTED || esp_wifi_get_config(WIFI_IF_STA, &c) != ESP_OK) return;
+  if (c.sta.listen_interval == NAP_LISTEN) return;
+  c.sta.listen_interval = NAP_LISTEN;
+  if (esp_wifi_set_config(WIFI_IF_STA, &c) != ESP_OK) return;
+  wifiGraceUntil = millis() + 15000;                            // keep-alive: let this reconnect finish
+  esp_wifi_disconnect();
+  esp_wifi_connect();
+}
+
+void napEnter() {
+  resting = true;
+  if (wifiEnabled && napWifi) {                                 // deep nap: Bluetooth stays, a touch brings Wi-Fi back
+    cloudHalt();
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    wifiUp = false; wifiScanning = false;
+    napRadioOff = true;
+  } else if (wifiEnabled) napListenLonger();
+  powerApply();                                                 // lowest contrast, deepest Wi-Fi power save
+  say(String("EVT rest=1 wifi=") + (napRadioOff ? "off" : "listen"));
+}
+
+void napLeave() {
+  resting = false;
+  if (napRadioOff) {                                            // reconnect in the background (no connecting screen)
+    napRadioOff = false;
+    WiFi.mode(WIFI_STA);
+    wifiTried = true; wifiUp = false; wifiScanning = false;
+    lastWifiTry = millis() - 30000;
+  }
+  powerApply();
+  say("EVT rest=0");
 }
 
 void powerGameStart() { setCpuFrequencyMhz(160); }              // games always get full speed
@@ -119,6 +165,9 @@ bool powerSetting(const String &key, const String &val, bool fromBle, bool fromC
   } else if (key == "rest") {
     restMin = constrain(v, 0, 240); prefs.putInt("rest", restMin);
     say("OK rest " + String(restMin));
+  } else if (key == "napwifi") {
+    napWifi = v != 0; prefs.putBool("napwifi", napWifi);
+    say("OK napwifi " + String(napWifi ? 1 : 0));
   } else if (key == "wifi") {
     bool on = v != 0;
     if (!on && fromCloud) { say("ERR Wi-Fi cannot be switched off over the internet (that link needs it)"); return true; }
@@ -146,7 +195,7 @@ void powerCommand(const String &arg) {   // POWERSIM usb|bat|real (serial-only t
 String powerStatus() {
   return " pmode=" + String(pmode) + " power=" + (onUsb() ? "usb" : "battery") + " emode=" + String(powerMode()) +
          " mhz=" + String(getCpuFrequencyMhz()) + " wifion=" + String(wifiEnabled ? 1 : 0) + " bleon=" + String(bleEnabled ? 1 : 0) +
-         " brightbat=" + String(brightBat) + " rest=" + String(restMin) + " resting=" + String(resting ? 1 : 0);
+         " brightbat=" + String(brightBat) + " rest=" + String(restMin) + " resting=" + String(resting ? 1 : 0) + " napwifi=" + String(napWifi ? 1 : 0);
 }
 
 // On battery (any mode: nobody is using it, so even Full may nap): asleep long enough? (Saver: half the time.)

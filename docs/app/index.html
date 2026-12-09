@@ -255,13 +255,15 @@
       <button data-m="2" disabled>🌙 Saver</button>
     </div>
     <div class="sub" id="powEst" style="margin-top:8px"></div>
+    <label class="row" style="margin-top:12px;color:var(--text);font-size:1rem;gap:10px"><input id="wifiOn" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 📶 Wi-Fi (cloud animations, games, weather, internet control, Claude, updates)</label>
+    <label class="row" style="margin-top:6px;color:var(--text);font-size:1rem;gap:10px"><input id="bleOn" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 🔵 Bluetooth (this app over Bluetooth, iPhone notifications)</label>
+    <div class="sub" style="margin-top:4px">Wi-Fi can only be switched off over Bluetooth (the internet link needs it).</div>
+    <label for="restSel">On battery: nap (dim, very low power) after sleeping (Saver: half the time)</label>
+    <select id="restSel" disabled><option value="0">Never</option><option value="2">2 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select>
+    <label class="row" style="margin-top:8px;color:var(--text);font-size:1rem;gap:10px"><input id="napWifi" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 😴 Deep nap: Wi-Fi off while napping (longest battery; Claude and internet control pause until you touch it, Bluetooth notifications still work)</label>
     <details style="margin-top:10px"><summary class="sub">Advanced</summary>
       <label for="brightBat">Brightness on battery <span id="brightBatVal" class="sub"></span></label>
       <input id="brightBat" type="range" min="10" max="255" step="5" value="180" disabled>
-      <label for="restSel">On battery: nap (dim, very low power) after sleeping (Saver: half the time)</label>
-      <select id="restSel" disabled><option value="0">Never</option><option value="2">2 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select>
-      <label class="row" style="margin-top:12px;color:var(--text);font-size:1rem;gap:10px"><input id="wifiOn" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 📶 Wi-Fi (cloud animations, games, weather, internet control, updates)</label>
-      <label class="row" style="margin-top:6px;color:var(--text);font-size:1rem;gap:10px"><input id="bleOn" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 🔵 Bluetooth (this app over Bluetooth, iPhone notifications)</label>
       <label for="batMah">Battery size (for the estimate)</label>
       <input id="batMah" inputmode="numeric" value="480">
       <div class="sub" style="margin-top:6px">On USB the robot always runs Full. Wi-Fi and Bluetooth can’t both be switched off from a phone; the robot’s own menu (hold → Power) can always switch them back on.</div>
@@ -449,7 +451,7 @@
     $('btnDisconnect').disabled = !on;
     if (on) $('welcome').style.display = 'none';
     $('lockChip').classList.remove('on');
-    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','batShow','brightBat','restSel','wifiOn','bleOn','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','batShow','brightBat','restSel','napWifi','wifiOn','bleOn','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     document.querySelectorAll('.cloudgame').forEach(b => { b.disabled = !on; });
     if (on && cloudConn) for (const id of ['btnWifi', 'btnForget', 'btnUnpair']) $(id).disabled = true;   // not over the internet
@@ -709,11 +711,12 @@
     });
     const names = ['Full', 'Balanced', 'Saver'];
     $('powNow').textContent = (d.power === 'usb' ? '🔌 On USB: running Full' : '🔋 On battery: running ' + names[+d.emode]) +
-      ' · ' + d.mhz + ' MHz · Wi-Fi ' + (d.wifion === '1' ? 'on' : 'off') + ' · Bluetooth ' + (d.bleon === '1' ? 'on' : 'off') + (d.resting === '1' ? ' · resting 😴' : '');
+      ' · ' + d.mhz + ' MHz · Wi-Fi ' + (d.wifion === '1' ? 'on' : 'off') + ' · Bluetooth ' + (d.bleon === '1' ? 'on' : 'off') + (d.resting === '1' ? ' · napping 😴' : '');
     if (document.activeElement !== $('brightBat')) { $('brightBat').value = d.brightbat; $('brightBatVal').textContent = Math.round(d.brightbat / 2.55) + '%'; }
     if (document.activeElement !== $('restSel')) $('restSel').value = d.rest;
     $('wifiOn').checked = d.wifion === '1';
     $('bleOn').checked = d.bleon === '1';
+    if (d.napwifi !== undefined) $('napWifi').checked = d.napwifi === '1';
     const bright = +d.pmode === 0 ? +d.bright : Math.min(+d.bright, +d.brightbat);
     $('powEst').textContent = '≈ ' + estHours(+d.pmode, d.wifion === '1', d.bleon === '1', bright).toFixed(1) +
       ' hours on a ' + (+$('batMah').value || 480) + ' mAh battery in this mode (estimate; measured once a battery is fitted)';
@@ -856,6 +859,7 @@
     $('brightBat').addEventListener('input', () => { $('brightBatVal').textContent = Math.round($('brightBat').value / 2.55) + '%'; });
     $('brightBat').onchange = () => send('SET brightbat ' + $('brightBat').value);
     $('restSel').onchange = () => send('SET rest ' + $('restSel').value);
+    $('napWifi').onchange = () => send('SET napwifi ' + ($('napWifi').checked ? 1 : 0));
     $('wifiOn').onchange = () => {
       if (!$('wifiOn').checked && !confirm('Switch Wi-Fi off? No cloud animations, cloud games, weather, internet control or updates until you switch it on again.')) { $('wifiOn').checked = true; return; }
       send('SET wifi ' + ($('wifiOn').checked ? 1 : 0));
