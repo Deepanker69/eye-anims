@@ -172,6 +172,24 @@ void icon(int id, int cx, int cy) {
       display.drawLine(cx, cy - 12, cx + 6, cy - 6, W_);
       display.drawLine(cx, cy + 12, cx + 6, cy + 6, W_);
       break;
+    case IC_PET: {                                            // paw print, toes wiggle
+      int w = ((t / 350) % 2) ? 1 : 0;
+      display.fillRoundRect(cx - 8, cy - 1, 16, 12, 6, W_);
+      display.fillCircle(cx - 11, cy - 5 - w, 3, W_);
+      display.fillCircle(cx - 4, cy - 10 + w, 3, W_);
+      display.fillCircle(cx + 4, cy - 10 - w, 3, W_);
+      display.fillCircle(cx + 11, cy - 5 + w, 3, W_);
+      break;
+    }
+    case IC_FOCUS: {                                          // tomato with a ticking hand
+      display.fillCircle(cx, cy + 2, 11, W_);
+      display.fillTriangle(cx - 5, cy - 11, cx + 5, cy - 11, cx, cy - 6, W_);
+      display.drawFastVLine(cx, cy - 14, 4, W_);
+      float a = (t / 125 % 60) * PI / 30;
+      display.drawLine(cx, cy + 2, cx + (int)(8 * sinf(a)), cy + 2 - (int)(8 * cosf(a)), B_);
+      display.fillCircle(cx, cy + 2, 1, B_);
+      break;
+    }
     case IC_BACK: {
       int nudge = ((t / 300) % 2) ? -2 : 0;
       display.fillTriangle(cx - 13 + nudge, cy, cx - 3 + nudge, cy - 9, cx - 3 + nudge, cy + 9, W_);

@@ -503,6 +503,7 @@ void sendStatus() {
   s += " battery=" + String(batOn ? 1 : 0) + " bat=" + batStatus() + " batmv=" + String(batMv) + " chg=" + String(batChg ? 1 : 0) + " batshow=" + String(batShow ? 1 : 0);
   s += " claude=" + claudeStatus();
   s += powerStatus();
+  s += funStatus();
   s += String(" face=") + FACES[faceIdx].id;
   s += " touch=" + String(digitalRead(PIN_TOUCH) == HIGH ? 1 : 0);
   s += " best_flappy=" + String(prefs.getUInt("bestF", 0));
@@ -694,6 +695,8 @@ void handleCommand(String line, bool fromBle) {
     } else say("ERR unknown game (GAMES lists them)");
   } else if (cmd == "GAMES") say(gamesLine());
   else if (cmd == "SHOT") sendShot("SHOT ");
+  else if (cmd == "PET") petCommand(arg);
+  else if (cmd == "FOCUS") focusCommand(arg);
   else if (cmd == "SCRIPT") scriptCommand(arg, fromBle);
   else if (cmd == "TAP") { evPress = true; evTap = true; say("OK tap"); }
   else if (cmd == "EXIT") { reqExit = true; say("OK exit"); }
@@ -732,7 +735,8 @@ void service() {
   idleTick();
   locTick();
   nightTick(false);
-  otaTick();   // runs from every loop that services commands, not just loop(): the player never returns to loop()
+  funTick();   // pet.ino: pet needs, saving, mood reactions
+  otaTick();  // runs from every loop that services commands, not just loop(): the player never returns to loop()
   pollSerial();
   char b[CMD_LEN];
   while (xQueueReceive(cmdQueue, b, 0) == pdTRUE) {
@@ -751,7 +755,7 @@ void service() {
   }
 }
 
-bool pendingRequest() { return reqGame || reqAnim.length() || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest || reqLoc || reqPair || secAsk || secDone || askPending || (notifPending() && (!inGame || callActive)); }
+bool pendingRequest() { return reqGame || reqAnim.length() || reqWifi || reqReload || reqMenu || reqEyes || reqWidget || reqOta.length() || reqSleep || wakeReq || reqScriptTest || reqLoc || reqPair || secAsk || secDone || askPending || (notifPending() && ((!inGame && !focusWork()) || callActive)); }
 
 // ---------- touch ----------
 void touchUpdate() {
@@ -760,7 +764,7 @@ void touchUpdate() {
   if (now != tDown && t - tLastChange > 30) {
     tLastChange = t;
     tDown = now;
-    if (now) { tDownAt = t; holdFired = false; longFired = false; evPress = true; markActivity(); }
+    if (now) { tDownAt = t; holdFired = false; longFired = false; evPress = true; markActivity(); funTouched(); }
     else if (!holdFired && t - tDownAt < HOLD_MS) evTap = true;
   }
   if (tDown && !holdFired && t - tDownAt >= HOLD_MS) { holdFired = true; evHold = true; }
@@ -2131,6 +2135,7 @@ void runGame(int g) {
   }
   inGame = false;
   powerGameEnd();
+  petPlayed();
   evPress = evTap = evHold = evLong = false;
   reqExit = false;
   holdName = "";      // back to the eyes
@@ -2222,11 +2227,11 @@ void showInfo() {
 }
 
 void runMenu() {
-  static const char *const labels[] = {"Eyes", "Clock & Weather", "Games", "Info", "Claude", "Power"};
-  static const int icons[] = {IC_EYES, IC_CLOCK, IC_GAMES, IC_INFO, IC_CLAUDE, IC_POWER};
+  static const char *const labels[] = {"Eyes", "Clock & Weather", "Games", "Info", "Claude", "Power", "Pet", "Focus"};
+  static const int icons[] = {IC_EYES, IC_CLOCK, IC_GAMES, IC_INFO, IC_CLAUDE, IC_POWER, IC_PET, IC_FOCUS};
   modeStr = "menu";
   say("EVT mode=menu");
-  int sel = runCarousel("MENU", labels, icons, nullptr, 6);
+  int sel = runCarousel("MENU", labels, icons, nullptr, 8);
   modeStr = "anim";   // timed out / a command took over: keep whatever was showing
   switch (sel) {
     case 0: holdName = ""; widgetMode = 0; runFaceMenu(); break;
@@ -2235,6 +2240,8 @@ void runMenu() {
     case 3: showInfo(); break;
     case 4: runClaude(); break;
     case 5: runPowerMenu(); break;
+    case 6: runPet(); break;
+    case 7: holdName = ""; widgetMode = 0; focusCommand("25"); break;   // holding "Focus" starts a 25 min round
   }
 }
 
@@ -2440,13 +2447,14 @@ bool handleRequests() {
   if (secDone) { int r = secDone; secDone = 0; secFinish(r); return true; }
   if (reqPair) { reqPair = false; runPairScreen(); setupDrawn = false; return true; }
   if (askPending) { runAsk(); setupDrawn = false; return true; }
-  if (notifPending()) { runNotify(); setupDrawn = false; return true; }
+  if (notifPending() && (!focusWork() || callActive)) { runNotify(); setupDrawn = false; return true; }
   if (reqMenu) {
     reqMenu = false;
     runMenu();
     setupDrawn = false;
     return true;
   }
+  if (funPending()) { runReaction(); return true; }   // pet.ino: a reaction (surprised, giggle, hungry ...)
   if (reqWidget) { widgetMode = reqWidget; reqWidget = 0; }
   if (reqEyes) { reqEyes = false; holdName = ""; widgetMode = 0; }
   if (reqGame) {
@@ -2498,8 +2506,9 @@ void runEyes(uint32_t maxMs) {
     if (millis() - wakeAt < 1200) evPress = evTap = evHold = evLong = false;   // the touch that woke it does nothing else
     bool tapped = take(evTap);
     navTouch();
-    if (pendingRequest()) break;
-    gHost.tap = tapped;
+    if (pendingRequest() || funPending()) break;
+    gHost.tap = funTap(tapped);                        // 1 tap -> the face; 2 / 3 / 4+ taps -> giggle / dizzy / purr
+    if (funPending()) break;
     gHost.down = tDown && !holdFired;
     if (esUpdate(faceVm) == ES_ERROR) {
       say("EVT face_error=" + String(esErrName(faceVm.err)) + " pc=" + String(faceVm.errPc));
@@ -2507,6 +2516,7 @@ void runEyes(uint32_t maxMs) {
       waitService(1000);
       break;
     }
+    funOverlay();                                      // pet.ino: heavy lids when tired
     batOverlay(107, 0);                                // battery icon (always, or only when low / charging)
     display.display();
     if (maxMs && millis() - start >= maxMs) break;
@@ -2569,6 +2579,7 @@ void setup() {
   notifyInit();
   batInit();
   powerInit();
+  petInit();
   faceIdx = 0;
   for (int i = 0; i < FACE_COUNT; i++) if (prefs.getString("face", "eyes") == FACES[i].id) faceIdx = i;
   loadCachedLists();
@@ -2582,6 +2593,7 @@ void setup() {
 void loop() {
   interrupted();
   if (handleRequests()) return;
+  if (focusActive()) { runFocus(); return; }   // pet.ino: a focus round / break is running
 
   if (!haveCreds()) {
     modeStr = "setup";

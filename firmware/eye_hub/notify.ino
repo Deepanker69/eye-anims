@@ -222,6 +222,7 @@ void runNotify() {
     nqCount--;
     String prev = modeStr;
     modeStr = n.call ? "notify:call" : "notify";
+    if (!n.call) funSurprise();                          // pet.ino: a quick surprised look first
     evPress = evTap = evHold = evLong = false;
     uint32_t t0 = millis();
     while (true) {

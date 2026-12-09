@@ -66,7 +66,10 @@ void batTick() {
   if (!batSimMv) batSoftTick(batMv);
   bool was = batChg;
   batChg = !batSimMv && (digitalRead(BAT_CHG_PIN) == LOW || batSoftChg);   // the CHRG wire, or the voltage jump
-  if (batChg != was) say(String("EVT charging=") + (batChg ? 1 : 0) + " mv=" + String(batMv));
+  if (batChg != was) {
+    say(String("EVT charging=") + (batChg ? 1 : 0) + " mv=" + String(batMv));
+    if (batChg) funCharging();                           // pet.ino: eating!
+  }
   int p = batPercent(batMv);
   batPct = p;
   if (!batChg && batPct <= 5 && batWarned > 5) { batWarned = 5; notifPush("Battery", "Battery almost empty", "please charge me!", false, false, 0, 0); }

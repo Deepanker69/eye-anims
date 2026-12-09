@@ -270,6 +270,21 @@
     </details>
   </section>
 
+  <section class="card c-pet" style="--c:#f7768e">
+    <h2><span class="ico">🐾</span>Pet &amp; Focus</h2>
+    <div class="sub" id="petNow">Connect to see how your robot feels.</div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnFeed" disabled>🍪 Feed</button>
+      <button id="btnPlay" disabled>🎾 Play</button>
+    </div>
+    <div class="sub" id="focusNow" style="margin-top:12px"></div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnFocus" disabled>🍅 Focus 25 min</button>
+      <button id="btnFocusStop" disabled>⏹ Stop</button>
+    </div>
+    <div class="sub" style="margin-top:8px">On the robot: 2 quick taps = giggle, 3 = dizzy, 4 or more = purr. Hold → Pet to feed it or play Catch, hold → Focus for a 25 min round (notifications wait; long hold stops it).</div>
+  </section>
+
   <section class="card c-set">
     <h2><span class="ico">🎛️</span>Settings</h2>
     <label for="bright">Screen brightness <span id="brightVal" class="sub"></span></label>
@@ -451,7 +466,7 @@
     $('btnDisconnect').disabled = !on;
     if (on) $('welcome').style.display = 'none';
     $('lockChip').classList.remove('on');
-    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','batShow','brightBat','restSel','napWifi','wifiOn','bleOn','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','batShow','brightBat','restSel','napWifi','btnFeed','btnPlay','btnFocus','wifiOn','bleOn','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     document.querySelectorAll('.cloudgame').forEach(b => { b.disabled = !on; });
     if (on && cloudConn) for (const id of ['btnWifi', 'btnForget', 'btnUnpair']) $(id).disabled = true;   // not over the internet
@@ -662,6 +677,7 @@
         if (document.activeElement !== sel) sel.value = d.sleep;
       }
       if (d.pmode !== undefined) showPower(d);
+      if (d.pet !== undefined) showPet(d);
       if (d.notify !== undefined) { $('notifyOn').checked = d.notify === '1'; $('notifyAll').checked = d.notifyall === '1'; }
       if (d.battery !== undefined) $('batteryOn').checked = d.battery === '1';
       if (d.batshow !== undefined) $('batShow').checked = d.batshow === '1';
@@ -720,6 +736,17 @@
     const bright = +d.pmode === 0 ? +d.bright : Math.min(+d.bright, +d.brightbat);
     $('powEst').textContent = '≈ ' + estHours(+d.pmode, d.wifion === '1', d.bleon === '1', bright).toFixed(1) +
       ' hours on a ' + (+$('batMah').value || 480) + ' mAh battery in this mode (estimate; measured once a battery is fitted)';
+  }
+
+  // ---- pet + focus (pet.ino): STATUS pet=food,fun,energy mood=... focus=phase,secondsLeft ----
+  function showPet(d) {
+    const [food, fun, energy] = String(d.pet).split(',').map(Number);
+    const moods = { happy: '😊 happy', ok: '🙂 ok', hungry: '🍽️ hungry', bored: '😐 bored', tired: '😴 tired' };
+    $('petNow').textContent = `${moods[d.mood] || d.mood} · 🍪 food ${food} · 🎾 fun ${fun} · ⚡ energy ${energy}`;
+    const [ph, left] = String(d.focus || '0,0').split(',').map(Number);
+    const mmss = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    $('focusNow').textContent = ph === 1 ? `🍅 Focusing: ${mmss(left)} left` : ph === 2 ? `☕ Break: ${mmss(left)} left` : ph === 3 ? '🍅 Round done: another one? (hold on the robot)' : 'Focus timer is off.';
+    $('btnFocusStop').disabled = !(rx || cloudConn) || !ph;
   }
 
   // ---- Claude Code setup commands (download checked against docs/claude/eyebot.js.sha256) ----
@@ -859,7 +886,11 @@
     $('brightBat').addEventListener('input', () => { $('brightBatVal').textContent = Math.round($('brightBat').value / 2.55) + '%'; });
     $('brightBat').onchange = () => send('SET brightbat ' + $('brightBat').value);
     $('restSel').onchange = () => send('SET rest ' + $('restSel').value);
-    $('napWifi').onchange = () => send('SET napwifi ' + ($('napWifi').checked ? 1 : 0));
+    $('btnFeed').onclick = () => send('PET FEED');
+    $('btnPlay').onclick = () => send('PET PLAY');
+    $('btnFocus').onclick = () => send('FOCUS 25');
+    $('btnFocusStop').onclick = () => send('FOCUS STOP');
+    $('napWifi').onchange =() => send('SET napwifi ' + ($('napWifi').checked ? 1 : 0));
     $('wifiOn').onchange = () => {
       if (!$('wifiOn').checked && !confirm('Switch Wi-Fi off? No cloud animations, cloud games, weather, internet control or updates until you switch it on again.')) { $('wifiOn').checked = true; return; }
       send('SET wifi ' + ($('wifiOn').checked ? 1 : 0));
