@@ -3,7 +3,7 @@
 //   Full      160 MHz, Wi-Fi light power save, fast Bluetooth advertising, USB brightness
 //   Balanced  80 MHz while idle (160 in games), Wi-Fi power save, slow advertising (~1 s), battery brightness
 //   Saver     Balanced + deeper Wi-Fi power save, dimmer, and naps after half the `rest` time
-// On battery, after `rest` min asleep the robot naps: dim closed eyes + a slow "z" (1 frame / 2 s), deepest Wi-Fi
+// On battery (any mode), after `rest` min asleep the robot naps: dim closed eyes + a slow "z" (1 frame / 2 s), deepest Wi-Fi
 // power save. Still reachable: Claude, approvals, notifications and a touch wake it.
 // Nothing visible changes: the eyes need far less than 80 MHz, and commands arrive ~0.1-0.3 s later at most.
 // Wi-Fi and Bluetooth can also be switched off (SET wifi / ble), but never both from a phone (no lock-out):
@@ -149,10 +149,10 @@ String powerStatus() {
          " brightbat=" + String(brightBat) + " rest=" + String(restMin) + " resting=" + String(resting ? 1 : 0);
 }
 
-// On battery (Balanced / Saver): has the robot been asleep long enough to nap? (Saver naps after half the time.)
+// On battery (any mode: nobody is using it, so even Full may nap): asleep long enough? (Saver: half the time.)
 bool restDue(uint32_t asleepMs) {
+  if (onUsb() || restMin <= 0) return false;
   int m = powerMode();
-  if (m == 0 || restMin <= 0) return false;
   uint32_t after = (uint32_t)restMin * 60000UL;
   return asleepMs > (m == 2 ? after / 2 : after);
 }

@@ -1550,7 +1550,7 @@ void runSleepScreen() {
       continue;
     }
     slFrame(st, stateStart, popCX, popCY, popR);
-    uint32_t frame = powerMode() ? SL_FRAME_MS * 2 : SL_FRAME_MS;   // 15 fps on battery: looks the same, half the work
+    uint32_t frame = onUsb() ? SL_FRAME_MS : SL_FRAME_MS * 2;   // 15 fps on battery: looks the same, half the work
     long wait = (long)frame - (long)(millis() - t0);
     if (wait > 0) delay(wait);
   }
