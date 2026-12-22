@@ -19,6 +19,7 @@ bool napWifi = false;                // deep nap: Wi-Fi off while napping (SET n
 int pmode = 1;                      // chosen mode on battery: 0 Full, 1 Balanced, 2 Saver
 int brightBat = 180;                 // brightness on battery (Balanced; Saver uses 2/3 of it)
 int restMin = 5;                     // on battery: nap after this many minutes asleep (0 = never)
+int deepMin = 20;                    // SET deep <min>: nap this long, then deep sleep (0 = never)
 int powerSim = 0;                    // serial test hook POWERSIM: 0 real, 1 USB, 2 battery
 int appliedMode = -1;
 
@@ -28,6 +29,7 @@ void powerInit() {
   brightBat = constrain(prefs.getInt("brightbat", 180), 0, 255);
   restMin = constrain(prefs.getInt("rest", 5), 0, 240);
   napWifi = prefs.getBool("napwifi", false);
+  deepMin = constrain(prefs.getInt("deep", 20), 0, 600);
   wifiEnabled = prefs.getBool("wifion", true);
   bleEnabled = prefs.getBool("bleon", true);
   if (!wifiEnabled && !bleEnabled) bleEnabled = true;          // never boot unreachable
@@ -112,6 +114,93 @@ void napLeave() {
   say("EVT rest=0");
 }
 
+// ---- deep sleep (0.20.0) ----
+// After `deep` minutes of nap on battery the chip switches itself almost completely off (~0.01 mA instead of ~50 mA).
+// The OLED keeps showing the last picture on its own (closed eyes + "z" at the lowest contrast), so you can still see
+// it is on. A touch wakes it (the TTP223 output on GPIO4 is a deep-sleep wake pin): it restarts in ~1 s straight to the
+// eyes, Wi-Fi rejoins in the background. Every DEEP_CHECK_MIN it wakes for ~0.2 s without radios to update the battery
+// on the screen and to notice the charger (voltage jump: then it starts up and eats).
+// Not while a Claude session on a linked PC is active (approvals may come) and never on USB.
+// While in deep sleep: no internet link, no notifications, no Claude approvals.
+#include <esp_sleep.h>
+#define DEEP_CHECK_MIN 20
+#define DEEP_EMPTY_PCT 3              // below this (not charging): screen off too, wake only by touch / charger + touch
+RTC_DATA_ATTR int deepLastMv = 0;
+RTC_DATA_ATTR uint32_t deepChecks = 0;
+
+bool deepDue(uint32_t napMs) {
+  return !onUsb() && deepMin > 0 && napMs > (uint32_t)deepMin * 60000UL && !claudeBusy() && !focusActive();
+}
+
+static void deepPicture(bool empty) {
+  display.ssd1306_command(SSD1306_SETCONTRAST);
+  display.ssd1306_command(1);
+  if (empty) {                                   // a few seconds of "charge me", then the screen goes dark
+    display.clearDisplay();
+    batteryIcon(54, 20, 0, false);
+    textCentered("charge me", 40, 1, W_);
+    display.display();
+    delay(4000);
+    display.ssd1306_command(SSD1306_DISPLAYOFF);
+  } else napFrame(1);                            // closed eyes + one "z" + the battery
+}
+
+static void deepGo(bool empty) {
+  while (digitalRead(PIN_TOUCH) == HIGH) delay(20);   // a finger is still on it: would wake at once
+  esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_TOUCH, ESP_GPIO_WAKEUP_GPIO_HIGH);
+  if (!empty) esp_sleep_enable_timer_wakeup((uint64_t)DEEP_CHECK_MIN * 60ULL * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
+void deepSleepNow() {
+  bool empty = batOn && batPct >= 0 && batPct < DEEP_EMPTY_PCT && !batChg;
+  say("EVT deepsleep=1 bat=" + String(batPct) + (empty ? " empty=1" : ""));
+  delay(300);                                    // let the line go out
+  petSaveNow();
+  deepLastMv = batMv;
+  deepChecks = 0;
+  cloudHalt();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  deepPicture(empty);
+  deepGo(empty);
+}
+
+// From setup() right after the display starts. A timer wake only refreshes the picture and goes back to sleep,
+// unless the charger was plugged in meanwhile. Returns normally when the robot should start up.
+void deepWakeCheck() {
+  esp_sleep_wakeup_cause_t c = esp_sleep_get_wakeup_cause();
+  deepWoke = c == ESP_SLEEP_WAKEUP_GPIO || c == ESP_SLEEP_WAKEUP_TIMER;
+  if (c != ESP_SLEEP_WAKEUP_TIMER) return;
+  batInit();
+  if (!batOn) return;
+  uint32_t sum = 0;
+  for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BAT_PIN);
+  int mv = (int)(sum / 16 * BAT_DIVIDER);
+  if (mv < 2500 || (deepLastMv > 2500 && mv > deepLastMv + 80)) return;   // charger plugged in (or no reading): start up
+  batMv = mv;
+  batPct = batPercent(mv);
+  if (mv < deepLastMv || deepLastMv < 2500) deepLastMv = mv;   // follow the slow fall, keep the reference for a jump
+  deepChecks++;
+  flipScreen = prefs.getBool("flip", false);
+  display.setRotation(flipScreen ? 2 : 0);
+  bool empty = batPct < DEEP_EMPTY_PCT;
+  deepPicture(empty);
+  deepGo(empty);
+}
+
+// End of setup() after a deep-sleep wake: no boot animation, Wi-Fi rejoins in the background, a little yawn.
+void deepWokeUp() {
+  if (!deepWoke) return;
+  if (wifiEnabled && haveCreds()) {
+    WiFi.mode(WIFI_STA);
+    wifiTried = true; wifiUp = false; wifiScanning = false;
+    lastWifiTry = millis() - 30000;
+  }
+  funRequest(RX_YAWN);
+  say("EVT deepsleep=0 checks=" + String(deepChecks));
+}
+
 void powerGameStart() { setCpuFrequencyMhz(160); }              // games always get full speed
 void powerGameEnd() { appliedMode = -2; powerApply(); }
 
@@ -120,6 +209,12 @@ void powerTick() {                                              // from service(
   if (last && millis() - last < 2000) return;
   last = millis() ? millis() : 1;
   if (powerMode() != appliedMode && !inGame) powerApply();
+  // battery empty for a whole minute (not charging): "charge me", then off, before the cell's own cut-off at ~2.5 V
+  static uint32_t emptySince = 0;
+  bool empty = batOn && batPct >= 0 && batPct < DEEP_EMPTY_PCT && !batChg && !onUsb();
+  if (!empty) emptySince = 0;
+  else if (!emptySince) emptySince = millis() ? millis() : 1;
+  else if (millis() - emptySince > 60000) deepSleepNow();
 }
 
 void wifiSet(bool on) {
@@ -168,6 +263,9 @@ bool powerSetting(const String &key, const String &val, bool fromBle, bool fromC
   } else if (key == "napwifi") {
     napWifi = v != 0; prefs.putBool("napwifi", napWifi);
     say("OK napwifi " + String(napWifi ? 1 : 0));
+  } else if (key == "deep") {
+    deepMin = constrain(v, 0, 600); prefs.putInt("deep", deepMin);
+    say("OK deep " + String(deepMin));
   } else if (key == "wifi") {
     bool on = v != 0;
     if (!on && fromCloud) { say("ERR Wi-Fi cannot be switched off over the internet (that link needs it)"); return true; }
@@ -195,7 +293,7 @@ void powerCommand(const String &arg) {   // POWERSIM usb|bat|real (serial-only t
 String powerStatus() {
   return " pmode=" + String(pmode) + " power=" + (onUsb() ? "usb" : "battery") + " emode=" + String(powerMode()) +
          " mhz=" + String(getCpuFrequencyMhz()) + " wifion=" + String(wifiEnabled ? 1 : 0) + " bleon=" + String(bleEnabled ? 1 : 0) +
-         " brightbat=" + String(brightBat) + " rest=" + String(restMin) + " resting=" + String(resting ? 1 : 0) + " napwifi=" + String(napWifi ? 1 : 0);
+         " brightbat=" + String(brightBat) + " rest=" + String(restMin) + " resting=" + String(resting ? 1 : 0) + " napwifi=" + String(napWifi ? 1 : 0) + " deep=" + String(deepMin);
 }
 
 // On battery (any mode: nobody is using it, so even Full may nap): asleep long enough? (Saver: half the time.)
@@ -210,8 +308,10 @@ bool restDue(uint32_t asleepMs) {
 void runPowerMenu() {
   const char *labels[6];
   int icons[6] = {IC_POWER, IC_POWER, IC_POWER, IC_WIFI, IC_BT, IC_BACK};
-  static const char *const modes[3] = {"Full", "Balanced", "Saver"};
-  for (int i = 0; i < 3; i++) labels[i] = modes[i];
+  // opens on the current mode (marked *), so a hold without tapping keeps it (it used to open on Full)
+  static const char *const modes[3] = {"Full", "Balanced", "Saver"}, *const cur[3] = {"Full *", "Balanced *", "Saver *"};
+  for (int i = 0; i < 3; i++) labels[i] = i == pmode ? cur[i] : modes[i];
+  carouselStart = pmode;
   labels[3] = wifiEnabled ? "WiFi: ON" : "WiFi: OFF";
   labels[4] = bleEnabled ? "Bluetooth: ON" : "Bluetooth: OFF";
   labels[5] = "Back";

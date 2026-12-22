@@ -73,6 +73,12 @@ static int claudeNewest() {
   return k;
 }
 
+// A Claude session on a linked PC sent usage in the last 10 minutes (someone is working: approvals may come).
+bool claudeBusy() {
+  for (int i = 0; i < CLAUDE_SRC; i++) if (csrc[i].at && millis() - csrc[i].at < 600000UL) return true;
+  return false;
+}
+
 // STATUS: claude=<session>,<week>,<age s>,<name> of the newest source (or "-"), claudes=<how many>
 String claudeStatus() {
   int k = claudeNewest(), n = 0;

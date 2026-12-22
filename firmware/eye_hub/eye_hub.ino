@@ -195,7 +195,8 @@ bool wifiEnabled = true, bleEnabled = true;          // power.ino switches
 bool cmdFromCloud = false;                           // the command being handled came over the internet
 bool resting = false;                                // napping on battery (power.ino: napEnter / napLeave)
 bool napRadioOff = false;                            // deep nap: Wi-Fi switched off for the nap (wifiKeepAlive waits)
-uint32_t wifiGraceUntil = 0;                         // a planned Wi-Fi reconnect is running: keep-alive leaves it alone
+bool deepWoke = false;                               // this start came out of deep sleep (power.ino)
+uint32_t wifiGraceUntil = 0;                       // a planned Wi-Fi reconnect is running: keep-alive leaves it alone
 int batMv = 0, batPct = -1;                          // -1 = no battery / battery reading off
 volatile uint32_t secStart = 0;
 bool secSim = false, secFresh = false;
@@ -530,7 +531,8 @@ void handleCommand(String line, bool fromBle) {
     return;
   }
 
-  bool passive = cmd == "NETS" || cmd == "CLOUD" || cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "GAMES" || cmd == "SHOT";
+  bool passive = cmd == "NETS" || cmd == "CLOUD" || cmd == "PING" || cmd == "STATUS" || cmd == "LIST" || cmd == "WEATHER" || cmd == "TIME" || cmd == "HELP" || cmd == "GAMES" || cmd == "SHOT" ||
+                 cmd == "CLAUDE";   // usage updates from the PC every few seconds: background data, must not wake the robot
   if (!passive) markActivity();
 
   if (cmd == "PING") say("PONG");
@@ -1549,7 +1551,7 @@ void runSleepScreen() {
   modeStr = "sleep";
   say("EVT mode=sleep");
   int st = 0, popCX = 0, popCY = 0, popR = 0;
-  uint32_t stateStart = millis(), asleepAt = millis(), napAt = 0, napN = 0;
+  uint32_t stateStart = millis(), asleepAt = millis(), napAt = 0, napN = 0, napSince = 0;
   while (true) {
     uint32_t t0 = millis();
     service();
@@ -1557,7 +1559,8 @@ void runSleepScreen() {
     evPress = evTap = evHold = evLong = false;       // while asleep a touch only wakes the robot
     if (wakeReq || pendingRequest()) break;
     if (restDue(millis() - asleepAt)) {               // nap: dim, one frame per 2 s (a touch / message wakes it)
-      if (!resting) { napEnter(); napAt = 0; }
+      if (!resting) { napEnter(); napAt = 0; napSince = millis(); }
+      if (deepDue(millis() - napSince)) deepSleepNow();   // power.ino: long nap -> chip off (does not return)
       if (!napAt || millis() - napAt >= NAP_STEP_MS) { napAt = millis() ? millis() : 1; napFrame(napN++); }
       delay(100);
       continue;
@@ -2152,8 +2155,10 @@ void runGame(int g) {
 // Hold the sensor to open. A carousel with one big icon at a time: tap = next (slides in), hold = choose
 // (a bar fills up while you hold). Closes itself after 8 s without a touch.
 // Returns the chosen index, or -1 if it timed out or a command took over. Emits EVT menu= / menu_pick=.
+int carouselStart = 0;   // the item shown first (set just before runCarousel, e.g. the current power mode)
 int runCarousel(const char *title, const char *const *labels, const int *icons, const bool *wifi, int n) {
-  int sel = 0;
+  int sel = constrain(carouselStart, 0, n - 1);
+  carouselStart = 0;
   evPress = evTap = evHold = evLong = false;
   uint32_t opened = millis(), last = millis(), lastDraw = 0;
   while (millis() - last < 8000) {
@@ -2596,6 +2601,7 @@ void setup() {
     Serial.println("SSD1306 not found");
     for (;;) delay(1000);
   }
+  deepWakeCheck();   // power.ino: a timer wake from deep sleep only refreshes the screen and sleeps again
   // 0.9.0: no more PIN (touch to pair), default animation, cycle mode or plays-per-animation setting
   if (!prefs.getBool("mig09", false)) {
     prefs.remove("pin"); prefs.remove("def"); prefs.remove("loops"); prefs.remove("mig08");
@@ -2621,7 +2627,8 @@ void setup() {
   startBLE();
   powerApply();
   Serial.println("EyeBot " FW_VERSION " ready, BLE name " + bleName);
-  bootAnimation(FW_VERSION);
+  if (deepWoke) deepWokeUp();   // touched awake from deep sleep: straight to the eyes, Wi-Fi in the background
+  else bootAnimation(FW_VERSION);
 }
 
 void loop() {

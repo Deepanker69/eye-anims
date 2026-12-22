@@ -280,6 +280,8 @@ static void petSave() {
   petSavedAt = millis(); petChanged = 0;
 }
 
+void petSaveNow() { petSave(); }                         // before deep sleep (power.ino)
+
 void petInit() {
   petFood = prefs.getUChar("pf", 80); petFun = prefs.getUChar("pu", 80); petEnergy = prefs.getUChar("pe", 80);
   petMinAt = millis();

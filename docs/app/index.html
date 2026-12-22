@@ -263,6 +263,8 @@
     <div class="sub" style="margin-top:4px">Wi-Fi can only be switched off over Bluetooth (the internet link needs it).</div>
     <label for="restSel">On battery: nap (dim, very low power) after sleeping (Saver: half the time)</label>
     <select id="restSel" disabled><option value="0">Never</option><option value="2">2 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select>
+    <label for="deepSel" style="margin-top:8px">On battery: deep sleep after napping (the chip switches off, the screen keeps the sleeping face; a touch wakes it in ~1 s). Waits while Claude Code is in use on your PC.</label>
+    <select id="deepSel" disabled><option value="0">Never</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option><option value="60">1 hour</option><option value="180">3 hours</option></select>
     <label class="row" style="margin-top:8px;color:var(--text);font-size:1rem;gap:10px"><input id="napWifi" type="checkbox" style="width:22px;height:22px;min-height:0;flex:0 0 auto" disabled> 😴 Deep nap: Wi-Fi off while napping (longest battery; Claude and internet control pause until you touch it, Bluetooth notifications still work)</label>
     <details style="margin-top:10px"><summary class="sub">Advanced</summary>
       <label for="brightBat">Brightness on battery <span id="brightBatVal" class="sub"></span></label>
@@ -470,7 +472,7 @@
     $('btnDisconnect').disabled = !on;
     if (on) $('welcome').style.display = 'none';
     $('lockChip').classList.remove('on');
-    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','batShow','brightBat','restSel','napWifi','btnFeed','btnPlay','btnFocus','wifiOn','bleOn','btnUnpair','btnFactory','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','batShow','brightBat','restSel','deepSel','napWifi','btnFeed','btnPlay','btnFocus','wifiOn','bleOn','btnUnpair','btnFactory','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     document.querySelectorAll('.cloudgame').forEach(b => { b.disabled = !on; });
     if (on && cloudConn) for (const id of ['btnWifi', 'btnForget', 'btnUnpair', 'btnFactory']) $(id).disabled = true;   // not over the internet
@@ -737,6 +739,7 @@
     $('wifiOn').checked = d.wifion === '1';
     $('bleOn').checked = d.bleon === '1';
     if (d.napwifi !== undefined) $('napWifi').checked = d.napwifi === '1';
+    if (d.deep !== undefined && document.activeElement !== $('deepSel')) $('deepSel').value = d.deep;
     const bright = +d.pmode === 0 ? +d.bright : Math.min(+d.bright, +d.brightbat);
     $('powEst').textContent = '≈ ' + estHours(+d.pmode, d.wifion === '1', d.bleon === '1', bright).toFixed(1) +
       ' hours on a ' + (+$('batMah').value || 480) + ' mAh battery in this mode (estimate; measured once a battery is fitted)';
@@ -890,6 +893,7 @@
     $('brightBat').addEventListener('input', () => { $('brightBatVal').textContent = Math.round($('brightBat').value / 2.55) + '%'; });
     $('brightBat').onchange = () => send('SET brightbat ' + $('brightBat').value);
     $('restSel').onchange = () => send('SET rest ' + $('restSel').value);
+    $('deepSel').onchange = () => send('SET deep ' + $('deepSel').value);
     $('btnFeed').onclick = () => send('PET FEED');
     $('btnPlay').onclick = () => send('PET PLAY');
     $('btnFocus').onclick = () => send('FOCUS 25');
