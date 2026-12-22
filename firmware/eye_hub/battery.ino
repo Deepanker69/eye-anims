@@ -14,7 +14,7 @@ int batWarned = 100;
 // cell's resistance, ~0.1-0.2 V on a small LiPo) and unplugging makes it drop. History of the smoothed voltage, one
 // sample per 2 s reading; ordinary load changes (games, Wi-Fi) move it far less than the threshold.
 #define BAT_HIST 30                         // 60 s
-#define BAT_STEP_MV 50                      // jump within 20 s = charger plugged in / pulled out
+#define BAT_STEP_MV 60                      // 10 s average jumped this much within ~20 s = charger plugged in / pulled out
 #define BAT_FALL_MV 25                      // falling this much over 60 s = not charging (catches a missed unplug)
 int16_t batHist[BAT_HIST];
 uint8_t batHistN = 0, batHistAt = 0;
@@ -37,10 +37,17 @@ static void batSoftTick(int mv) {
     if ((int32_t)(millis() - batQuietUntil) < 0) return;
     batQuietUntil = 0;
   }
-  if (batHistN >= 10) {
-    int d20 = mv - batAgo(10);
-    if (d20 >= BAT_STEP_MV) batSoftChg = true;
-    else if (d20 <= -BAT_STEP_MV) batSoftChg = false;
+  if (batHistN >= 14) {
+    // 0.20.1: average of the last 5 readings (10 s) against 5 readings ~20 s earlier; single readings wobble by
+    // tens of mV (ADC noise x2 divider, Wi-Fi bursts), and two cells in parallel halve the charger's jump.
+    int now5 = mv, old5 = 0;
+    for (int i = 1; i <= 4; i++) now5 += batAgo(i);
+    for (int i = 10; i <= 14; i++) old5 += batAgo(i);
+    int d = now5 / 5 - old5 / 5;
+    static uint32_t lastNote = 0;                      // for tuning: how big the steps really are
+    if (abs(d) >= 30 && millis() - lastNote > 10000) { lastNote = millis(); say("EVT batstep d=" + String(d) + " mv=" + String(mv)); }
+    if (d >= BAT_STEP_MV) batSoftChg = true;
+    else if (d <= -BAT_STEP_MV) batSoftChg = false;
   }
   if (batSoftChg && batHistN >= BAT_HIST && batAgo(BAT_HIST) - mv >= BAT_FALL_MV) batSoftChg = false;
   batHist[batHistAt] = (int16_t)mv;
