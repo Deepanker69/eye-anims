@@ -67,7 +67,20 @@ static void batSoftTick(int mv) {
   if (batHistN < BAT_HIST) batHistN++;
 }
 
+// Divider resistors are +-5 %: SET batcal <permille> corrects the reading. Reference: while the TP4056 is charging in
+// its last phase the cell sits at exactly 4.20 V (0.20.4: one robot read 4116 there -> batcal 1020).
+int batCal = 1000;
+int batCalValue() { return batCal; }
+void batSetCal(int v) {
+  batCal = constrain(v, 900, 1100);
+  prefs.putInt("batcal", batCal);
+  batMv = 0;                                          // no smoothing across the change
+  batLoadChanged();
+  say("OK batcal " + String(batCal));
+}
+
 void batInit() {
+  batCal = constrain(prefs.getInt("batcal", 1000), 900, 1100);
   batOn = prefs.getBool("battery", false);
   batShow = prefs.getBool("batshow", true);
   if (batOn) { pinMode(BAT_PIN, INPUT); pinMode(BAT_CHG_PIN, INPUT_PULLUP); analogSetPinAttenuation(BAT_PIN, ADC_11db); }
@@ -92,7 +105,7 @@ void batTick() {
   else {
     uint32_t sum = 0;
     for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BAT_PIN);
-    mv = (int)(sum / 16 * BAT_DIVIDER);
+    mv = (int)(sum / 16 * BAT_DIVIDER * batCal / 1000);
   }
   if (mv < 2500) { batPct = -1; batMv = mv; return; }                // nothing connected
   batMv = (batMv > 2500 && !batSimMv) ? (batMv * 3 + mv) / 4 : mv;   // smoothing (not for the test hook)

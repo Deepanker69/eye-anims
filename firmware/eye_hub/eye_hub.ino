@@ -501,7 +501,7 @@ void sendStatus() {
   s += " secure=" + String(bleSecure ? 1 : 0);
   s += " cloud=" + String(cloudState());
   s += " notify=" + String(notifyOn ? 1 : 0) + " notifyall=" + String(notifyAll ? 1 : 0) + " ancs=" + String(ancsReady ? 1 : 0);
-  s += " battery=" + String(batOn ? 1 : 0) + " bat=" + batStatus() + " batmv=" + String(batMv) + " chg=" + String(batChg ? 1 : 0) + " batshow=" + String(batShow ? 1 : 0);
+  s += " battery=" + String(batOn ? 1 : 0) + " bat=" + batStatus() + " batmv=" + String(batMv) + " chg=" + String(batChg ? 1 : 0) + " batshow=" + String(batShow ? 1 : 0) + " batcal=" + String(batCalValue());
   s += " claude=" + claudeStatus();
   s += powerStatus();
   s += funStatus();
@@ -668,6 +668,8 @@ void handleCommand(String line, bool fromBle) {
       prefs.putInt("sleep", sleepAfterSec);
       lastActivity = millis();
       say("OK sleep " + String(sleepAfterSec));
+    } else if (key == "batcal") {   // battery reading correction in 1/1000 (1020 = +2%): battery.ino
+      batSetCal(val.toInt());
     } else if (key == "notify" || key == "notifyall" || key == "battery" || key == "batshow") {
       bool v = val.toInt() != 0;
       if (key == "notify") { notifyOn = v; prefs.putBool("notify", v); }

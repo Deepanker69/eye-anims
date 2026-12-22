@@ -177,7 +177,7 @@ void deepWakeCheck() {
   if (!batOn) return;
   uint32_t sum = 0;
   for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BAT_PIN);
-  int mv = (int)(sum / 16 * BAT_DIVIDER);
+  int mv = (int)(sum / 16 * BAT_DIVIDER * batCal / 1000);
   if (mv < 2500 || (deepLastMv > 2500 && mv > deepLastMv + 80)) return;   // charger plugged in (or no reading): start up
   batMv = mv;
   batPct = batPercent(mv);
