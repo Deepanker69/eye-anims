@@ -148,6 +148,9 @@
   <div class="card" id="banner" role="status">
     This browser has no Bluetooth (iPhone Safari, for example). No problem: <b>connect over the internet</b> ☁️ below.
     The first time, link this phone with the robot’s link code (on the robot: hold → Info → tap once).
+    <br><b>New robot, no Wi-Fi yet?</b> The first setup needs Bluetooth: on iPhone open this page in the free
+    <a href="https://apps.apple.com/app/bluefy-web-ble-browser/id1492822055" target="_blank" rel="noopener">Bluefy</a> browser
+    (App Store), connect, enter your Wi-Fi, done. After that Safari works over the internet.
   </div>
 
   <section class="card" id="welcome">
@@ -320,8 +323,9 @@
     </label>
     <div class="row" style="margin-top:14px">
       <button id="btnUnpair" class="danger" disabled>📵 Forget all paired phones</button>
+      <button id="btnFactory" class="danger" disabled>🧹 Factory reset</button>
     </div>
-    <div class="sub" style="margin-top:8px">Saved on the device, so they stay after a restart. After “forget”, every phone (this one too, next time) must be allowed again with a touch.</div>
+    <div class="sub" style="margin-top:8px">Saved on the device, so they stay after a restart. After “forget”, every phone (this one too, next time) must be allowed again with a touch. Factory reset erases everything (Wi-Fi, phones, link code, pet, settings): do it before giving the robot away. Without the app: hold → Info → tap 3 times → hold 6 s.</div>
   </section>
 
   <section class="card c-game">
@@ -466,10 +470,10 @@
     $('btnDisconnect').disabled = !on;
     if (on) $('welcome').style.display = 'none';
     $('lockChip').classList.remove('on');
-    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','batShow','brightBat','restSel','napWifi','btnFeed','btnPlay','btnFocus','wifiOn','bleOn','btnUnpair','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
+    for (const id of ['btnWifi','btnForget','btnClock','btnWx','btnWxRefresh','city','btnCity','btnGps','btnLocAuto','btnEyes','bright','flip','sleepSel','night','nightFrom','nightTo','notifyOn','notifyAll','batteryOn','batShow','brightBat','restSel','napWifi','btnFeed','btnPlay','btnFocus','wifiOn','bleOn','btnUnpair','btnFactory','btnReload','btnFlappy','btnDino','btnExit','pad','raw','btnRaw'])
       $(id).disabled = !on;
     document.querySelectorAll('.cloudgame').forEach(b => { b.disabled = !on; });
-    if (on && cloudConn) for (const id of ['btnWifi', 'btnForget', 'btnUnpair']) $(id).disabled = true;   // not over the internet
+    if (on && cloudConn) for (const id of ['btnWifi', 'btnForget', 'btnUnpair', 'btnFactory']) $(id).disabled = true;   // not over the internet
     if (!on) {
       $('fwline').textContent = 'Not connected';
       pairUi('');
@@ -901,7 +905,8 @@
     };
     try { $('batMah').value = localStorage.getItem('eyebotMah') || '480'; } catch (e) {}
     $('batMah').onchange = () => { try { localStorage.setItem('eyebotMah', $('batMah').value); } catch (e) {} if (powState) showPower(powState); };
-    $('btnUnpair').onclick = () => { if (confirm('Forget every paired phone? Each phone must be allowed again with a touch on the robot.')) send('UNPAIR'); };
+    $('btnFactory').onclick = () => { if (confirm('Factory reset? The robot forgets its Wi-Fi, every phone, its link code, the pet and all settings, then restarts like new.') && confirm('Really erase everything?')) send('FACTORY YES'); };
+    $('btnUnpair').onclick =() => { if (confirm('Forget every paired phone? Each phone must be allowed again with a touch on the robot.')) send('UNPAIR'); };
     $('btnClock').onclick = () => send('SHOW clock');
     $('btnWx').onclick = () => send('SHOW weather');
     $('btnWxRefresh').onclick = () => { toast('Fetching weather...'); send('WEATHER'); };

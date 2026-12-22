@@ -718,6 +718,11 @@ void handleCommand(String line, bool fromBle) {
     }
     say(netsLine());
   } else if (cmd == "RELOAD") { reqReload = true; say("OK reload"); }
+  else if (cmd == "FACTORY") {   // Bluetooth / USB only (refused over the internet)
+    if (arg != "YES") { say("ERR use: FACTORY YES (erases Wi-Fi, phones, link code, pet and settings)"); return; }
+    say("OK factory reset");
+    factoryReset();
+  }
   else say("ERR unknown command (HELP)");
 }
 
@@ -747,7 +752,7 @@ void service() {
       int sp = w.indexOf(' ');
       if (sp > 0) w = w.substring(0, sp);
       w.toUpperCase();
-      if (w == "WIFI" || w == "FORGET" || w == "SCRIPT" || w == "BLESIM" || w == "HELLO" || w == "BATSIM" || w == "POWERSIM") { say("ERR not allowed over the internet"); continue; }
+      if (w == "WIFI" || w == "FORGET" || w == "SCRIPT" || w == "BLESIM" || w == "HELLO" || w == "BATSIM" || w == "POWERSIM" || w == "FACTORY") { say("ERR not allowed over the internet"); continue; }
     }
     cmdFromCloud = b[0] == 'C';
     handleCommand(line, b[0] == 'B');
@@ -2199,8 +2204,27 @@ void runGamesMenu() {
   else if (pick >= 2 && pick < n - 1) reqGame = GAME_CLOUD_BASE + (pick - 2);
 }
 
-// Info: 3 pages, a tap moves on: the QR code that opens the app, the link code for internet control, the details.
-// Closes after 10 s without a touch.
+// Factory reset: forget everything (Wi-Fi, phones, Bluetooth bonds, link key, Claude PCs, pet, settings) and restart
+// as a new robot: the setup screen with the app QR shows again. A new link key is made, so old phones lose access.
+void factoryReset() {
+  say("EVT reset=factory");
+  display.clearDisplay();
+  textCentered("Erasing...", 20, 1, W_);
+  textCentered("see you soon!", 34, 1, W_);
+  display.display();
+  delay(400);                         // let the reply reach the phone
+  cloudHalt();
+  NimBLEDevice::deleteAllBonds();
+  WiFi.disconnect(true, true);        // also the Wi-Fi driver's own saved network
+  prefs.clear();
+  prefs.end();
+  delay(200);
+  ESP.restart();
+}
+
+#define RESET_HOLD_MS 6000
+// Info: 4 pages, a tap moves on: the QR code that opens the app, the link code for internet control, the details,
+// factory reset (a real finger held 6 s; the remote HOLD command cannot do it). Closes after 10 s without a touch.
 void showInfo() {
   String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("no WiFi");
   int page = 0;
@@ -2211,14 +2235,24 @@ void showInfo() {
     service();
     touchUpdate();
     evPress = evLong = false;
-    if (pendingRequest() || take(evHold)) break;
+    bool hold = take(evHold);
+    if (pendingRequest() || (hold && page != 3)) break;
     if (take(evTap)) {
-      page = (page + 1) % 3;
+      page = (page + 1) % 4;
       last = millis();
-      say(String("EVT info=") + (page == 0 ? "qr" : (page == 1 ? "link" : "details")));
+      static const char *const names[] = {"qr", "link", "details", "reset"};
+      say(String("EVT info=") + names[page]);
       if (page == 1) makeLinkQr();
     }
-    if (page == 2) infoScreen(FW_VERSION, bleName.c_str(), pairedCount(), ip.c_str());
+    if (page == 3) {
+      int pct = -1;
+      if (tDown && holdFired) {       // past the normal hold: count towards the reset
+        last = millis();
+        pct = (int)((millis() - tDownAt) * 100 / RESET_HOLD_MS);
+        if (pct >= 100) factoryReset();
+      }
+      resetScreen(pct);
+    } else if (page == 2) infoScreen(FW_VERSION, bleName.c_str(), pairedCount(), ip.c_str());
     else if (page == 1) linkScreen(cloudState());
     else qrInfoScreen(FW_VERSION);
     delay(40);

@@ -397,6 +397,26 @@ void linkScreen(int state) {
 }
 
 // Info, first page: the QR code that opens the app.
+// Info, last page: factory reset. pct < 0 = not touched yet; 0..100 = how long the finger has been held.
+void resetScreen(int pct) {
+  display.clearDisplay();
+  headerBar("FACTORY RESET", -1, 0);
+  display.setTextSize(1);
+  display.setTextColor(W_);
+  if (pct < 0) {
+    textCentered("Erases Wi-Fi, phones,", 16, 1, W_);
+    textCentered("link code and pet", 26, 1, W_);
+    textCentered("HOLD 6 s = reset", 42, 1, W_);
+    textCentered("tap = cancel", 53, 1, W_);
+  } else {
+    textCentered("Keep holding...", 18, 1, W_);
+    textCentered("let go = cancel", 30, 1, W_);
+    display.drawRoundRect(8, 44, 112, 12, 3, W_);
+    display.fillRoundRect(10, 46, constrain(pct, 0, 100) * 108 / 100, 8, 2, W_);
+  }
+  display.display();
+}
+
 void qrInfoScreen(const char *version) {
   uint32_t t = millis();
   display.clearDisplay();
