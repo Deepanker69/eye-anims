@@ -46,8 +46,20 @@ static void batSoftTick(int mv) {
     int d = now5 / 5 - old5 / 5;
     static uint32_t lastNote = 0;                      // for tuning: how big the steps really are
     if (abs(d) >= 30 && millis() - lastNote > 10000) { lastNote = millis(); say("EVT batstep d=" + String(d) + " mv=" + String(mv)); }
-    if (d >= BAT_STEP_MV) batSoftChg = true;
-    else if (d <= -BAT_STEP_MV) batSoftChg = false;
+    // 0.20.3: a jump alone is not enough (the reading swings +-60 mV by itself with 2 cells): it must still be up a
+    // minute later. A charger keeps pushing the voltage up; the swings fall back within about a minute.
+    static uint32_t pendAt = 0;
+    static int pendBase = 0;
+    if (!batSoftChg) {
+      if (!pendAt && d >= BAT_STEP_MV) { pendAt = millis() ? millis() : 1; pendBase = old5 / 5; }
+      else if (pendAt && millis() - pendAt >= 60000) {
+        if (now5 / 5 >= pendBase + BAT_STEP_MV) batSoftChg = true;
+        pendAt = 0;
+      }
+    } else {
+      pendAt = 0;
+      if (d <= -BAT_STEP_MV) batSoftChg = false;
+    }
   }
   if (batSoftChg && batHistN >= BAT_HIST && batAgo(BAT_HIST) - mv >= BAT_FALL_MV) batSoftChg = false;
   batHist[batHistAt] = (int16_t)mv;
