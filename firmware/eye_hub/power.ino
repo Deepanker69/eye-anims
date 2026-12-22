@@ -65,6 +65,7 @@ static void powerAdvInterval(int m) {
 // Applies the mode in effect (call after settings change, a USB/battery change and after games).
 void powerApply() {
   int m = powerMode();
+  batLoadChanged();                                            // battery.ino: no charger guessing from this load step
   if (!inGame) setCpuFrequencyMhz(m == 0 ? 160 : 80);
   if (wifiEnabled && WiFi.getMode() != WIFI_OFF) WiFi.setSleep((m == 2 || resting) ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
   if (m != appliedMode) powerAdvInterval(m);
@@ -201,7 +202,7 @@ void deepWokeUp() {
   say("EVT deepsleep=0 checks=" + String(deepChecks));
 }
 
-void powerGameStart() { setCpuFrequencyMhz(160); }              // games always get full speed
+void powerGameStart() { setCpuFrequencyMhz(160); batLoadChanged(); }              // games always get full speed
 void powerGameEnd() { appliedMode = -2; powerApply(); }
 
 void powerTick() {                                              // from service(): USB plugged in / pulled out?

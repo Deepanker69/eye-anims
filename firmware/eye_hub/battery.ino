@@ -22,7 +22,21 @@ bool batSoftChg = false;
 
 static int batAgo(int samples) { return batHist[(batHistAt + BAT_HIST - samples) % BAT_HIST]; }
 
+// The robot's own current just changed a lot (nap / sleep / wake / game / power mode): the cell voltage springs back
+// or sags by tens of mV over the next seconds, which looked like a charger (0.20.0: "charging" when a nap began).
+// Start the history again after a 30 s pause, so only jumps that happen without such a change count.
+uint32_t batQuietUntil = 0;
+void batLoadChanged() {
+  batHistN = 0;
+  batQuietUntil = millis() + 30000;
+  if (!batQuietUntil) batQuietUntil = 1;
+}
+
 static void batSoftTick(int mv) {
+  if (batQuietUntil) {
+    if ((int32_t)(millis() - batQuietUntil) < 0) return;
+    batQuietUntil = 0;
+  }
   if (batHistN >= 10) {
     int d20 = mv - batAgo(10);
     if (d20 >= BAT_STEP_MV) batSoftChg = true;

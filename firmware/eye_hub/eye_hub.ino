@@ -1548,6 +1548,7 @@ static void napFrame(uint32_t n) {
 void runSleepScreen() {
   sleeping = true;
   wakeReq = false;
+  batLoadChanged();   // battery.ino: less work now, the voltage springs back a little (not a charger)
   modeStr = "sleep";
   say("EVT mode=sleep");
   int st = 0, popCX = 0, popCY = 0, popR = 0;
@@ -1571,6 +1572,7 @@ void runSleepScreen() {
     if (wait > 0) delay(wait);
   }
   if (resting) napLeave();
+  batLoadChanged();
   sleeping = false;
   wakeReq = false;
   wakeAt = millis();
